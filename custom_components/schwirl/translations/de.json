@@ -1,0 +1,28 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Schwirl einrichten",
+        "description": "Aktiviert den geschützten Endpoint /api/schwirl/config, den visuellen Sidebar-Konfigurator, Push-Reload und Live-Online-Sensoren für alle Wandpanels.",
+        "data": {
+          "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
+          "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Schwirl ist bereits eingerichtet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Schwirl-Optionen",
+        "data": {
+          "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
+          "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
+        }
+      }
+    }
+  }
+}

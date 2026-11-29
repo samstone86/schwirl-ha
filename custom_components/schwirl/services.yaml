@@ -1,0 +1,39 @@
+reload_config:
+  name: Reload panel configuration
+  description: Push an immediate configuration reload event to all Schwirl wall panels or one specific panel.
+  fields:
+    device_id:
+      name: Panel device_id
+      description: Optional specific panel device_id (leave empty to reload all panels).
+      example: hallway-main
+      selector:
+        text:
+
+ring_doorbell:
+  name: Trigger doorbell camera popup
+  description: Wake connected Schwirl panels and open the fullscreen doorbell camera modal.
+  fields:
+    camera_entity_id:
+      name: Camera entity
+      description: Optional camera entity to stream (defaults to doorbell.default_camera_entity_id).
+      example: camera.front_door
+      selector:
+        entity:
+          domain: camera
+
+broadcast:
+  name: Send intercom broadcast signal
+  description: Fire a one-way intercom broadcast notification event to Schwirl panels.
+  fields:
+    target_device_id:
+      name: Target panel
+      description: Target device_id or "all" to announce across every allowed panel.
+      default: all
+      selector:
+        text:
+    from_display_name:
+      name: Sender name
+      description: Label displayed on receiving Schwirl panels.
+      default: Home Assistant
+      selector:
+        text:

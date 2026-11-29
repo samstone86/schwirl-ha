@@ -1,0 +1,28 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Schwirl",
+        "description": "Enable the authenticated /api/schwirl/config endpoint, visual sidebar configurator, push reload, and live wall-panel presence sensors.",
+        "data": {
+          "show_sidebar_panel": "Show Schwirl configurator in sidebar (admin only)",
+          "offline_timeout_seconds": "Panel offline watchdog timeout (seconds)"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Schwirl is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Schwirl Options",
+        "data": {
+          "show_sidebar_panel": "Show Schwirl configurator in sidebar (admin only)",
+          "offline_timeout_seconds": "Panel offline watchdog timeout (seconds)"
+        }
+      }
+    }
+  }
+}
