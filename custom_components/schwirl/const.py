@@ -43,6 +43,10 @@ VALID_FORM_FACTORS = frozenset({"compact", "medium", "expanded"})
 VALID_IDLE_STRATEGIES = frozenset({"screen_off", "backlight_zero"})
 VALID_STREAM_TYPES = frozenset({"hls", "rtsp", "mjpeg"})
 VALID_INTERCOM_ACTIONS = frozenset({"call", "broadcast", "toggle_dnd"})
+VALID_MUSIC_MEDIA_TYPES = frozenset({"track", "album", "artist", "playlist", "radio", "podcast"})
+VALID_MUSIC_ENQUEUE_MODES = frozenset({"play", "next", "add", "replace"})
+MAX_MEDIA_QUICK_PRESETS = 12
+MUSIC_ASSISTANT_DOMAIN = "music_assistant"
 VALID_TILE_TYPES = frozenset(
     {
         "light",

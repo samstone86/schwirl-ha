@@ -9,9 +9,13 @@ const TABS = [
   { id: "profiles", label: "Panels & Profiles" },
   { id: "pages", label: "Pages & Tile Builder" },
   { id: "intercom", label: "Intercom & Doorbell" },
-  { id: "theme", label: "Adaptive Theme" },
+  { id: "theme", label: "Global Settings & Theme" },
   { id: "raw", label: "Raw JSON" },
 ];
+
+const MAX_QUICK_PRESETS = 12;
+const MUSIC_MEDIA_TYPES = ["radio", "playlist", "album", "artist", "track", "podcast"];
+const MUSIC_ENQUEUE_MODES = ["play", "next", "add", "replace"];
 
 /**
  * Native Home Assistant custom sidebar panel (`schwirl-config-panel`) for visual configuration
@@ -36,6 +40,7 @@ class SchwirlConfigPanel extends HTMLElement {
     this._apiPath = "/api/schwirl/config";
     this._validation = { is_valid: true, errors: [], warnings: [] };
     this._presence = {};
+    this._musicAssistantEntries = [];
     this._toast = null;
     this._dirty = false;
   }
@@ -71,6 +76,9 @@ class SchwirlConfigPanel extends HTMLElement {
       this._apiPath = result.api_config_path || "/api/schwirl/config";
       this._validation = result.validation || { is_valid: true, errors: [], warnings: [] };
       this._presence = result.presence || {};
+      this._musicAssistantEntries = Array.isArray(result.music_assistant_entries)
+        ? result.music_assistant_entries
+        : [];
       this._dirty = false;
       this._loaded = true;
     } catch (err) {
@@ -221,6 +229,17 @@ class SchwirlConfigPanel extends HTMLElement {
     if (!profile || !profile.pages?.length) return null;
     if (this._selectedPageIdx >= profile.pages.length) this._selectedPageIdx = 0;
     return profile.pages[this._selectedPageIdx];
+  }
+
+  _ensureMusicAssistantConfig() {
+    if (!this._config.music_assistant || typeof this._config.music_assistant !== "object") {
+      this._config.music_assistant = {
+        enabled: true,
+        config_entry_id: null,
+        default_enqueue: "play",
+      };
+    }
+    return this._config.music_assistant;
   }
 
   _syncPeersFromProfiles() {
@@ -379,6 +398,41 @@ class SchwirlConfigPanel extends HTMLElement {
         textarea.json-editor {
           min-height: 460px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
           font-size: 12.5px; line-height: 1.45;
+        }
+        .sub-section {
+          margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.09));
+          background: rgba(255,255,255,0.02);
+        }
+        .sub-section h3 {
+          margin: 0 0 8px; font-size: 12.5px; font-weight: 700;
+          color: var(--secondary-text-color, #9aa4b2); text-transform: uppercase; letter-spacing: 0.04em;
+        }
+        .toggle-row {
+          display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+          font-size: 13px; font-weight: 600; color: var(--primary-text-color, #f1f5f9);
+        }
+        .toggle-row input[type="checkbox"] {
+          width: 16px; height: 16px; accent-color: var(--schwirl-accent); cursor: pointer;
+        }
+        .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+        .chip {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 4px 10px; border-radius: 999px; font-size: 12px;
+          background: rgba(233,169,75,0.16); border: 1px solid rgba(233,169,75,0.38);
+          color: var(--primary-text-color, #f8fafc);
+        }
+        .chip-remove {
+          border: none; background: transparent; color: #f87171; cursor: pointer;
+          font-size: 12px; font-weight: 700; padding: 0 2px; line-height: 1;
+        }
+        .preset-row {
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.08));
+          border-radius: 10px; padding: 10px; margin-bottom: 8px;
+          background: rgba(0,0,0,0.16);
+        }
+        .hint {
+          margin: 4px 0 0; font-size: 12px; color: var(--secondary-text-color, #9aa4b2);
         }
       </style>
 
@@ -638,6 +692,107 @@ class SchwirlConfigPanel extends HTMLElement {
         </div>
       `;
     }
+    if (type === "media") {
+      const maEnabled = tile.music_assistant_enabled !== false;
+      const groupMembers = Array.isArray(tile.group_members) ? tile.group_members : [];
+      const presets = Array.isArray(tile.quick_presets) ? tile.quick_presets : [];
+
+      const memberChips = groupMembers.length
+        ? `<div class="chip-list">${groupMembers
+            .map(
+              (member, gIdx) => `
+              <span class="chip">
+                <span>${escapeHtml(member)}</span>
+                <button type="button" class="chip-remove" data-media-gm-remove="${idx}" data-gm-idx="${gIdx}" title="Remove speaker">✕</button>
+              </span>
+            `
+            )
+            .join("")}</div>`
+        : `<p class="hint" style="margin-bottom: 8px;">No multi-room group members configured.</p>`;
+
+      const presetRows = presets.length
+        ? presets
+            .map(
+              (preset, pIdx) => `
+              <div class="preset-row">
+                <div class="tile-head" style="margin-bottom: 8px;">
+                  <strong style="font-size: 12.5px;">Preset #${pIdx + 1}</strong>
+                  <button type="button" class="btn sm danger" data-media-preset-del="${idx}" data-pidx="${pIdx}">Remove</button>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>Label</label>
+                    <input data-preset-field="label" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.label || "")}" placeholder="Chill Jazz" />
+                  </div>
+                  <div class="field">
+                    <label>Media ID / Name / URI</label>
+                    <input data-preset-field="media_id" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.media_id || "")}" placeholder="spotify://playlist/... or Radio Name" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>Media Type</label>
+                    <select data-preset-field="media_type" data-tidx="${idx}" data-pidx="${pIdx}">
+                      <option value="" ${!preset.media_type ? "selected" : ""}>(Auto)</option>
+                      ${MUSIC_MEDIA_TYPES.map(
+                        (mt) =>
+                          `<option value="${mt}" ${preset.media_type === mt ? "selected" : ""}>${mt.charAt(0).toUpperCase() + mt.slice(1)}</option>`
+                      ).join("")}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Enqueue Mode</label>
+                    <select data-preset-field="enqueue" data-tidx="${idx}" data-pidx="${pIdx}">
+                      <option value="" ${!preset.enqueue ? "selected" : ""}>(Global Default)</option>
+                      ${MUSIC_ENQUEUE_MODES.map(
+                        (em) =>
+                          `<option value="${em}" ${preset.enqueue === em ? "selected" : ""}>${em.charAt(0).toUpperCase() + em.slice(1)}</option>`
+                      ).join("")}
+                    </select>
+                  </div>
+                  <div class="field" style="max-width: 140px;">
+                    <label>Icon (optional)</label>
+                    <input data-preset-field="icon" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.icon || "")}" placeholder="radio" />
+                  </div>
+                  <div class="field" style="flex: 0 0 auto; justify-content: flex-end;">
+                    <label class="toggle-row" style="margin-top: 16px;">
+                      <input type="checkbox" data-preset-bool="radio_mode" data-tidx="${idx}" data-pidx="${pIdx}" ${preset.radio_mode === true ? "checked" : ""} />
+                      <span>Radio Mode</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            `
+            )
+            .join("")
+        : `<p class="hint">No quick presets yet. Add up to ${MAX_QUICK_PRESETS} one-tap Music Assistant presets.</p>`;
+
+      extraFields += `
+        <div class="sub-section">
+          <label class="toggle-row">
+            <input type="checkbox" data-tile-bool="music_assistant_enabled" data-tidx="${idx}" ${maEnabled ? "checked" : ""} />
+            <span>Enable Music Assistant controls on this Media tile</span>
+          </label>
+        </div>
+
+        <div class="sub-section">
+          <h3>Multi-Room Group Members</h3>
+          ${memberChips}
+          <div class="row">
+            <input list="dl-media" data-media-gm-input="${idx}" placeholder="media_player.kitchen" style="flex: 1; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--divider-color, rgba(255,255,255,0.16)); background: var(--primary-background-color, #111417); color: var(--primary-text-color, #f8fafc); font-size: 13px;" />
+            <button type="button" class="btn sm" data-media-gm-add="${idx}">+ Add Speaker</button>
+          </div>
+        </div>
+
+        <div class="sub-section">
+          <div class="tile-head" style="margin-bottom: 8px;">
+            <h3 style="margin: 0;">Quick Presets (${presets.length}/${MAX_QUICK_PRESETS})</h3>
+            <button type="button" class="btn sm" data-media-preset-add="${idx}" ${presets.length >= MAX_QUICK_PRESETS ? "disabled" : ""}>+ Add Preset</button>
+          </div>
+          ${presetRows}
+        </div>
+      `;
+    }
     if (type === "camera") {
       extraFields += `
         <div class="row">
@@ -835,7 +990,70 @@ class SchwirlConfigPanel extends HTMLElement {
 
   _renderThemeTab() {
     const theme = this._config.theme || {};
+    const ma = this._config.music_assistant || {
+      enabled: true,
+      config_entry_id: null,
+      default_enqueue: "play",
+    };
+    const maEntries = this._musicAssistantEntries || [];
+    const configuredMaId = ma.config_entry_id || "";
+    const knownMaIds = new Set(maEntries.map((e) => e.entry_id));
+    const maStatusBadge =
+      maEntries.length === 1
+        ? `<span class="badge ok">1 instance auto-detected</span>`
+        : maEntries.length > 1
+          ? `<span class="badge warn">${maEntries.length} instances detected — select one</span>`
+          : `<span class="badge offline">No Music Assistant instance detected</span>`;
+
     return `
+      <div class="card">
+        <div class="tile-head">
+          <h2>Music Assistant (Global Settings)</h2>
+          ${maStatusBadge}
+        </div>
+        <div style="margin-bottom: 14px;">
+          <label class="toggle-row">
+            <input type="checkbox" id="ma-enabled" ${ma.enabled !== false ? "checked" : ""} />
+            <span>Enable Music Assistant integration for Schwirl panels</span>
+          </label>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label>Music Assistant Instance</label>
+            <select id="ma-entry-select">
+              <option value="" ${!configuredMaId ? "selected" : ""}>Auto-detect (single instance)</option>
+              ${maEntries
+                .map(
+                  (entry) =>
+                    `<option value="${escapeHtml(entry.entry_id)}" ${configuredMaId === entry.entry_id ? "selected" : ""}>${escapeHtml(entry.title)} (${escapeHtml(entry.entry_id)})</option>`
+                )
+                .join("")}
+              ${
+                configuredMaId && !knownMaIds.has(configuredMaId)
+                  ? `<option value="${escapeHtml(configuredMaId)}" selected>Custom (${escapeHtml(configuredMaId)})</option>`
+                  : ""
+              }
+            </select>
+          </div>
+          <div class="field">
+            <label>Config Entry ID (override or blank for auto-detect)</label>
+            <input id="ma-entry-id" value="${escapeHtml(configuredMaId)}" placeholder="Leave empty for Auto-detect (single instance)" />
+          </div>
+          <div class="field" style="max-width: 220px;">
+            <label>Default Enqueue Mode</label>
+            <select id="ma-default-enqueue">
+              ${MUSIC_ENQUEUE_MODES.map(
+                (mode) =>
+                  `<option value="${mode}" ${(ma.default_enqueue || "play") === mode ? "selected" : ""}>${mode.charAt(0).toUpperCase() + mode.slice(1)}</option>`
+              ).join("")}
+            </select>
+          </div>
+        </div>
+        <p class="hint">
+          When left on <strong>Auto-detect (single instance)</strong> and exactly one Music Assistant integration entry is active in Home Assistant, Schwirl automatically injects its <code>config_entry_id</code> into <code>/api/schwirl/config</code> without modifying your saved config.
+        </p>
+      </div>
+
       <div class="card">
         <h2>Adaptive Day / Night Theme & Backlight</h2>
         <div class="row">
@@ -1051,6 +1269,105 @@ class SchwirlConfigPanel extends HTMLElement {
         this._markDirty();
       })
     );
+    r.querySelectorAll("[data-tile-bool]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        tile[el.dataset.tileBool] = Boolean(el.checked);
+        this._markDirty();
+      })
+    );
+    const addGroupMember = (tidx) => {
+      const page = this._selectedPage();
+      if (!page) return;
+      const tile = page.tiles[tidx];
+      const input = r.querySelector(`[data-media-gm-input="${tidx}"]`);
+      const entityId = input?.value?.trim() || "";
+      if (!entityId) return;
+      tile.group_members = Array.isArray(tile.group_members) ? tile.group_members : [];
+      if (!tile.group_members.includes(entityId)) {
+        tile.group_members.push(entityId);
+      }
+      if (input) input.value = "";
+      this._markDirty();
+    };
+    r.querySelectorAll("[data-media-gm-add]").forEach((btn) =>
+      btn.addEventListener("click", () => addGroupMember(Number(btn.dataset.mediaGmAdd)))
+    );
+    r.querySelectorAll("[data-media-gm-input]").forEach((input) =>
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addGroupMember(Number(input.dataset.mediaGmInput));
+        }
+      })
+    );
+    r.querySelectorAll("[data-media-gm-remove]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.mediaGmRemove)];
+        if (!Array.isArray(tile.group_members)) return;
+        tile.group_members.splice(Number(btn.dataset.gmIdx), 1);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-media-preset-add]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.mediaPresetAdd)];
+        tile.quick_presets = Array.isArray(tile.quick_presets) ? tile.quick_presets : [];
+        if (tile.quick_presets.length >= MAX_QUICK_PRESETS) return;
+        tile.quick_presets.push({
+          label: `Preset ${tile.quick_presets.length + 1}`,
+          media_id: "",
+          media_type: "playlist",
+          enqueue: "play",
+          radio_mode: false,
+        });
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-media-preset-del]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.mediaPresetDel)];
+        if (!Array.isArray(tile.quick_presets)) return;
+        tile.quick_presets.splice(Number(btn.dataset.pidx), 1);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-preset-field]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const preset = tile?.quick_presets?.[Number(el.dataset.pidx)];
+        if (!preset) return;
+        const f = el.dataset.presetField;
+        const val = el.value.trim();
+        if (val === "" && (f === "media_type" || f === "enqueue" || f === "icon")) {
+          delete preset[f];
+        } else {
+          preset[f] = val;
+        }
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-preset-bool]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const preset = tile?.quick_presets?.[Number(el.dataset.pidx)];
+        if (!preset) return;
+        preset[el.dataset.presetBool] = Boolean(el.checked);
+        this._markDirty();
+      })
+    );
 
     // Intercom & Doorbell events
     r.getElementById("btn-sync-peers")?.addEventListener("click", () => this._syncPeersFromProfiles());
@@ -1083,6 +1400,28 @@ class SchwirlConfigPanel extends HTMLElement {
       this._markDirty();
     });
     r.getElementById("btn-test-doorbell")?.addEventListener("click", () => this._testDoorbell());
+
+    // Music Assistant Global Settings events
+    r.getElementById("ma-enabled")?.addEventListener("change", (e) => {
+      const ma = this._ensureMusicAssistantConfig();
+      ma.enabled = Boolean(e.target.checked);
+      this._markDirty();
+    });
+    r.getElementById("ma-entry-select")?.addEventListener("change", (e) => {
+      const ma = this._ensureMusicAssistantConfig();
+      ma.config_entry_id = e.target.value.trim() || null;
+      this._markDirty();
+    });
+    r.getElementById("ma-entry-id")?.addEventListener("change", (e) => {
+      const ma = this._ensureMusicAssistantConfig();
+      ma.config_entry_id = e.target.value.trim() || null;
+      this._markDirty();
+    });
+    r.getElementById("ma-default-enqueue")?.addEventListener("change", (e) => {
+      const ma = this._ensureMusicAssistantConfig();
+      ma.default_enqueue = e.target.value;
+      this._markDirty();
+    });
 
     // Theme events
     const bindTheme = (id, key, isNum = false) => {

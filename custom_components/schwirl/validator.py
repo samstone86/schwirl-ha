@@ -8,12 +8,15 @@ from typing import Any
 from .const import (
     ENTITY_ID_REGEX,
     HEX_COLOR_REGEX,
+    MAX_MEDIA_QUICK_PRESETS,
     MAX_RECOMMENDED_COMPACT_TILES,
     MAX_RECOMMENDED_EXPANDED_TILES,
     SCHEMA_VERSION,
     VALID_FORM_FACTORS,
     VALID_IDLE_STRATEGIES,
     VALID_INTERCOM_ACTIONS,
+    VALID_MUSIC_ENQUEUE_MODES,
+    VALID_MUSIC_MEDIA_TYPES,
     VALID_STREAM_TYPES,
     VALID_THEME_MODES,
     VALID_TILE_TYPES,
@@ -77,6 +80,7 @@ def validate_config(
     _validate_theme(config.get("theme"), errors, referenced_entities)
     _validate_intercom(config.get("intercom"), errors, referenced_entities)
     _validate_doorbell(config.get("doorbell"), errors, referenced_entities)
+    _validate_music_assistant(config.get("music_assistant"), errors)
     profile_ids = _validate_profiles(
         config.get("profiles"),
         errors,
@@ -261,6 +265,32 @@ def _validate_doorbell(
         errors.append("doorbell.auto_dismiss_seconds must be an integer >= 0.")
 
 
+def _validate_music_assistant(
+    music_assistant: Any,
+    errors: list[str],
+) -> None:
+    if music_assistant is None:
+        return
+    if not isinstance(music_assistant, dict):
+        errors.append("music_assistant must be an object.")
+        return
+
+    enabled = music_assistant.get("enabled", True)
+    if not isinstance(enabled, bool):
+        errors.append("music_assistant.enabled must be a boolean.")
+
+    config_entry_id = music_assistant.get("config_entry_id")
+    if config_entry_id is not None and not isinstance(config_entry_id, str):
+        errors.append("music_assistant.config_entry_id must be a string or null.")
+
+    default_enqueue = music_assistant.get("default_enqueue", "play")
+    if not isinstance(default_enqueue, str) or default_enqueue not in VALID_MUSIC_ENQUEUE_MODES:
+        errors.append(
+            f"music_assistant.default_enqueue must be one of {sorted(VALID_MUSIC_ENQUEUE_MODES)}, "
+            f"got '{default_enqueue}'."
+        )
+
+
 def _validate_profiles(
     profiles: Any,
     errors: list[str],
@@ -413,8 +443,11 @@ def _validate_tiles(
             )
             continue
 
-        if tile_type in ("light", "switch", "scene", "media"):
+        if tile_type in ("light", "switch", "scene"):
             _check_required_entity(tile.get("entity_id"), f"{prefix}.entity_id", errors, referenced)
+        elif tile_type == "media":
+            _check_required_entity(tile.get("entity_id"), f"{prefix}.entity_id", errors, referenced)
+            _validate_media_tile_extras(tile, prefix, errors, referenced)
         elif tile_type == "climate":
             _check_required_entity(tile.get("entity_id"), f"{prefix}.entity_id", errors, referenced)
             min_t = tile.get("min_temp_c", 16.0)
@@ -456,3 +489,76 @@ def _validate_tiles(
                 and tile["target_device_id"].strip()
             ):
                 errors.append(f"{prefix}.target_device_id is required when action is 'call'.")
+
+
+def _validate_media_tile_extras(
+    tile: dict[str, Any],
+    prefix: str,
+    errors: list[str],
+    referenced: set[str],
+) -> None:
+    if "music_assistant_enabled" in tile and not isinstance(tile["music_assistant_enabled"], bool):
+        errors.append(f"{prefix}.music_assistant_enabled must be a boolean.")
+
+    if "group_members" in tile:
+        group_members = tile["group_members"]
+        if not isinstance(group_members, list):
+            errors.append(f"{prefix}.group_members must be a list of media_player entity_ids.")
+        else:
+            for m_idx, member in enumerate(group_members):
+                if not is_valid_entity_id(member) or not member.strip().startswith("media_player."):
+                    errors.append(
+                        f"{prefix}.group_members[{m_idx}]: expected valid media_player.* entity_id, "
+                        f"got '{member}'."
+                    )
+                else:
+                    referenced.add(member.strip())
+
+    if "quick_presets" in tile:
+        quick_presets = tile["quick_presets"]
+        if not isinstance(quick_presets, list):
+            errors.append(f"{prefix}.quick_presets must be a list.")
+        else:
+            if len(quick_presets) > MAX_MEDIA_QUICK_PRESETS:
+                errors.append(
+                    f"{prefix}.quick_presets cannot exceed {MAX_MEDIA_QUICK_PRESETS} items "
+                    f"(got {len(quick_presets)})."
+                )
+            for p_idx, preset in enumerate(quick_presets):
+                p_prefix = f"{prefix}.quick_presets[{p_idx}]"
+                if not isinstance(preset, dict):
+                    errors.append(f"{p_prefix} must be an object.")
+                    continue
+
+                p_label = preset.get("label")
+                if not isinstance(p_label, str) or not p_label.strip():
+                    errors.append(f"{p_prefix}.label must be a non-empty string.")
+
+                media_id = preset.get("media_id")
+                if not isinstance(media_id, str) or not media_id.strip():
+                    errors.append(f"{p_prefix}.media_id must be a non-empty string.")
+
+                media_type = preset.get("media_type")
+                if media_type is not None and (
+                    not isinstance(media_type, str) or media_type not in VALID_MUSIC_MEDIA_TYPES
+                ):
+                    errors.append(
+                        f"{p_prefix}.media_type must be one of {sorted(VALID_MUSIC_MEDIA_TYPES)}, "
+                        f"got '{media_type}'."
+                    )
+
+                enqueue = preset.get("enqueue")
+                if enqueue is not None and (
+                    not isinstance(enqueue, str) or enqueue not in VALID_MUSIC_ENQUEUE_MODES
+                ):
+                    errors.append(
+                        f"{p_prefix}.enqueue must be one of {sorted(VALID_MUSIC_ENQUEUE_MODES)}, "
+                        f"got '{enqueue}'."
+                    )
+
+                if "radio_mode" in preset and not isinstance(preset["radio_mode"], bool):
+                    errors.append(f"{p_prefix}.radio_mode must be a boolean.")
+
+                icon = preset.get("icon")
+                if icon is not None and not isinstance(icon, str):
+                    errors.append(f"{p_prefix}.icon must be a string.")

@@ -123,6 +123,9 @@ export function createDefaultTile(type, index) {
         entity_id: "media_player.living_room",
         icon: "music_note",
         span: 2,
+        music_assistant_enabled: true,
+        group_members: [],
+        quick_presets: [],
       };
     case "camera":
       return {

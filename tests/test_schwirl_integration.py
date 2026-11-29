@@ -50,9 +50,22 @@ def _install_ha_stubs() -> None:
             for fn in list(self.listeners.get(event_type, [])):
                 fn(evt)
 
+    class FakeConfigEntries:
+        def __init__(self) -> None:
+            self._entries_by_domain: dict[str, list] = {}
+
+        def set_entries(self, domain: str, entries: list) -> None:
+            self._entries_by_domain[domain] = list(entries)
+
+        def async_entries(self, domain: str | None = None) -> list:
+            if domain is None:
+                return [e for lst in self._entries_by_domain.values() for e in lst]
+            return list(self._entries_by_domain.get(domain, []))
+
     class FakeHass:
         def __init__(self) -> None:
             self.bus = FakeBus()
+            self.config_entries = FakeConfigEntries()
             self.data: dict = {}
             self._saved_stores: dict[str, object] = {}
             self._scheduled_callbacks: list[tuple[int, object]] = []
@@ -186,6 +199,117 @@ class TestSchwirlValidator(unittest.TestCase):
             const.presence_entity_id_for_device("hallway-main"),
         )
 
+    def test_valid_music_assistant_and_media_tile_extras(self) -> None:
+        cfg = storage.build_default_config()
+        self.assertEqual(
+            {"enabled": True, "config_entry_id": None, "default_enqueue": "play"},
+            cfg["music_assistant"],
+        )
+        cfg["music_assistant"] = {
+            "enabled": True,
+            "config_entry_id": "ma_entry_01",
+            "default_enqueue": "next",
+        }
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "media",
+                "id": "media_living",
+                "label": "Living Room Audio",
+                "entity_id": "media_player.living_room",
+                "span": 2,
+                "music_assistant_enabled": True,
+                "group_members": ["media_player.kitchen", "media_player.dining"],
+                "quick_presets": [
+                    {
+                        "label": "Morning Jazz",
+                        "media_id": "spotify://playlist/jazz",
+                        "media_type": "playlist",
+                        "enqueue": "replace",
+                        "radio_mode": True,
+                        "icon": "radio",
+                    },
+                    {
+                        "label": "BBC Radio 1",
+                        "media_id": "BBC Radio 1",
+                        "media_type": "radio",
+                    },
+                ],
+            }
+        )
+        report = validator.validate_config(
+            cfg,
+            known_entity_ids={
+                "light.hallway",
+                "media_player.living_room",
+                "media_player.kitchen",
+            },
+        )
+        self.assertTrue(report.is_valid, f"Unexpected errors: {report.errors}")
+        self.assertTrue(any("media_player.dining" in w for w in report.warnings))
+        self.assertFalse(any("media_player.kitchen" in w for w in report.warnings))
+
+    def test_rejects_invalid_music_assistant_group_members_and_quick_presets(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["music_assistant"] = {
+            "enabled": "yes",
+            "config_entry_id": 12345,
+            "default_enqueue": "shuffle",
+        }
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "media",
+                "id": "media_bad",
+                "label": "Bad Media",
+                "entity_id": "media_player.living_room",
+                "span": 2,
+                "music_assistant_enabled": "true",
+                "group_members": ["light.kitchen", "INVALID"],
+                "quick_presets": [
+                    {
+                        "label": "   ",
+                        "media_id": "",
+                        "media_type": "video",
+                        "enqueue": "append_now",
+                        "radio_mode": "yes",
+                        "icon": 42,
+                    }
+                ],
+            }
+        )
+        report = validator.validate_config(cfg)
+        self.assertFalse(report.is_valid)
+        self.assertTrue(any("music_assistant.enabled" in e for e in report.errors))
+        self.assertTrue(any("music_assistant.config_entry_id" in e for e in report.errors))
+        self.assertTrue(any("music_assistant.default_enqueue" in e for e in report.errors))
+        self.assertTrue(any("music_assistant_enabled" in e for e in report.errors))
+        self.assertTrue(any("group_members[0]" in e for e in report.errors))
+        self.assertTrue(any("group_members[1]" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].label" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].media_id" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].media_type" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].enqueue" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].radio_mode" in e for e in report.errors))
+        self.assertTrue(any("quick_presets[0].icon" in e for e in report.errors))
+
+        # > 12 quick presets must also be rejected
+        too_many = storage.build_default_config()
+        too_many["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "media",
+                "id": "media_overflow",
+                "label": "Overflow Media",
+                "entity_id": "media_player.living_room",
+                "span": 2,
+                "quick_presets": [
+                    {"label": f"Preset {i}", "media_id": f"radio://{i}"}
+                    for i in range(const.MAX_MEDIA_QUICK_PRESETS + 1)
+                ],
+            }
+        )
+        overflow_report = validator.validate_config(too_many)
+        self.assertFalse(overflow_report.is_valid)
+        self.assertTrue(any("quick_presets cannot exceed 12" in e for e in overflow_report.errors))
+
 
 class TestSchwirlStorageAndHttp(unittest.TestCase):
     def test_storage_bootstrap_save_and_http_etag_304(self) -> None:
@@ -225,6 +349,97 @@ class TestSchwirlStorageAndHttp(unittest.TestCase):
             ok_report = await store.async_save(updated)
             self.assertTrue(ok_report.is_valid)
             self.assertNotEqual(initial_etag, store.etag)
+
+        asyncio.run(_run())
+
+    def test_music_assistant_auto_discovery_and_etag_behavior(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            view = http_api.SchwirlConfigView(store, hass)
+
+            # 0 entries -> untouched, ETag equals store ETag
+            resp_zero = await view.get(types.SimpleNamespace(headers={}))
+            self.assertEqual(200, resp_zero.status)
+            etag_zero = resp_zero.headers["ETag"]
+            self.assertEqual(store.etag, etag_zero)
+            self.assertIsNone(json.loads(resp_zero.text)["music_assistant"]["config_entry_id"])
+
+            # Exactly 1 active entry (+ 1 disabled entry ignored) -> auto-injected without mutating store
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [
+                    types.SimpleNamespace(entry_id="ma_live_01", title="Music Assistant", disabled_by=None),
+                    types.SimpleNamespace(entry_id="ma_old_02", title="Old MA", disabled_by="user"),
+                ],
+            )
+            discovered = http_api.get_active_music_assistant_entries(hass)
+            self.assertEqual([{"entry_id": "ma_live_01", "title": "Music Assistant"}], discovered)
+
+            resp_one = await view.get(types.SimpleNamespace(headers={}))
+            self.assertEqual(200, resp_one.status)
+            etag_one = resp_one.headers["ETag"]
+            self.assertNotEqual(etag_zero, etag_one)
+            self.assertEqual(
+                "ma_live_01",
+                json.loads(resp_one.text)["music_assistant"]["config_entry_id"],
+            )
+            # Stored user config must NOT be mutated
+            self.assertIsNone(store.config["music_assistant"]["config_entry_id"])
+
+            # 304 Not Modified matches auto-injected ETag
+            resp_304 = await view.get(types.SimpleNamespace(headers={"If-None-Match": etag_one}))
+            self.assertEqual(304, resp_304.status)
+
+            # Changing the single MA entry rotates the served ETag
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [types.SimpleNamespace(entry_id="ma_live_99", title="Music Assistant v2", disabled_by=None)],
+            )
+            resp_changed = await view.get(types.SimpleNamespace(headers={"If-None-Match": etag_one}))
+            self.assertEqual(200, resp_changed.status)
+            self.assertNotEqual(etag_one, resp_changed.headers["ETag"])
+            self.assertEqual(
+                "ma_live_99",
+                json.loads(resp_changed.text)["music_assistant"]["config_entry_id"],
+            )
+
+            # 2+ active entries -> ambiguous, leave untouched (None)
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [
+                    types.SimpleNamespace(entry_id="ma_a", title="MA A", disabled_by=None),
+                    types.SimpleNamespace(entry_id="ma_b", title="MA B", disabled_by=None),
+                ],
+            )
+            resp_two = await view.get(types.SimpleNamespace(headers={}))
+            self.assertEqual(200, resp_two.status)
+            self.assertIsNone(json.loads(resp_two.text)["music_assistant"]["config_entry_id"])
+            self.assertEqual(etag_zero, resp_two.headers["ETag"])
+
+            # Explicitly configured config_entry_id is never overwritten even with 1 active entry
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [types.SimpleNamespace(entry_id="ma_auto", title="MA Auto", disabled_by=None)],
+            )
+            explicit_cfg = store.config
+            explicit_cfg["music_assistant"]["config_entry_id"] = "ma_explicit"
+            save_report = await store.async_save(explicit_cfg)
+            self.assertTrue(save_report.is_valid)
+            resp_explicit = await view.get(types.SimpleNamespace(headers={}))
+            self.assertEqual(
+                "ma_explicit",
+                json.loads(resp_explicit.text)["music_assistant"]["config_entry_id"],
+            )
+
+            # Disabled music_assistant skips auto-injection
+            disabled_cfg = store.config
+            disabled_cfg["music_assistant"]["enabled"] = False
+            disabled_cfg["music_assistant"]["config_entry_id"] = None
+            self.assertTrue((await store.async_save(disabled_cfg)).is_valid)
+            resp_disabled = await view.get(types.SimpleNamespace(headers={}))
+            self.assertIsNone(json.loads(resp_disabled.text)["music_assistant"]["config_entry_id"])
 
         asyncio.run(_run())
 
@@ -289,6 +504,9 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertIn('customElements.define("schwirl-config-panel"', panel_js)
         self.assertIn("schwirl/config/save", panel_js)
         self.assertIn("/api/schwirl/config", panel_js)
+        self.assertIn("music_assistant_entries", panel_js)
+        self.assertIn("group_members", panel_js)
+        self.assertIn("quick_presets", panel_js)
 
 
 if __name__ == "__main__":

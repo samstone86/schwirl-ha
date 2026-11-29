@@ -15,6 +15,7 @@ from .const import (
     EVENT_DOORBELL_RING,
     presence_entity_id_for_device,
 )
+from .http_api import get_active_music_assistant_entries
 from .presence import SchwirlPresenceTracker
 from .storage import SchwirlConfigStore, build_default_config
 from .validator import validate_config
@@ -70,6 +71,7 @@ def ws_config_get(
             "api_config_path": API_CONFIG_PATH,
             "validation": report.as_dict(),
             "presence": presence.snapshot_all(),
+            "music_assistant_entries": get_active_music_assistant_entries(hass),
         },
     )
 

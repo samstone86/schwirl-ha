@@ -76,6 +76,11 @@ def build_default_config() -> dict[str, Any]:
             "default_camera_entity_id": None,
             "auto_dismiss_seconds": 60,
         },
+        "music_assistant": {
+            "enabled": True,
+            "config_entry_id": None,
+            "default_enqueue": "play",
+        },
         "profiles": [
             {
                 "device_id": "hallway-main",
@@ -207,6 +212,11 @@ class SchwirlConfigStore:
         self._etag: str = self._compute_etag(self._config)
 
     @property
+    def hass(self) -> HomeAssistant:
+        """Return the Home Assistant instance backing this store."""
+        return self._hass
+
+    @property
     def config(self) -> dict[str, Any]:
         """Return a defensive copy of the currently active configuration."""
         return deepcopy(self._config)
@@ -260,10 +270,20 @@ class SchwirlConfigStore:
 
     def serialize_json(self) -> str:
         """Return canonical UTF-8 JSON for HTTP delivery to Android panels."""
-        return json.dumps(self._config, ensure_ascii=False, indent=2)
+        return self.serialize_config_json(self._config)
 
     @staticmethod
-    def _compute_etag(config: dict[str, Any]) -> str:
+    def serialize_config_json(config: dict[str, Any]) -> str:
+        """Serialize any Schwirl config dictionary to canonical UTF-8 JSON."""
+        return json.dumps(config, ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def compute_etag(config: dict[str, Any]) -> str:
+        """Compute a quoted strong ETag for a Schwirl configuration dictionary."""
         canonical = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
         return f'"{digest}"'
+
+    @staticmethod
+    def _compute_etag(config: dict[str, Any]) -> str:
+        return SchwirlConfigStore.compute_etag(config)

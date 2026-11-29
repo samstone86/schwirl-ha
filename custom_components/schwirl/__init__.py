@@ -23,7 +23,7 @@ from .const import (
     STATIC_FRONTEND_URL,
     VERSION,
 )
-from .http_api import SchwirlConfigView
+from .http_api import SchwirlConfigView, get_active_music_assistant_entries
 from .presence import SchwirlPresenceTracker
 from .services import async_register_services, async_unregister_services
 from .storage import SchwirlConfigStore
@@ -51,7 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     if not hass.data.get(f"{DOMAIN}_http_registered"):
-        hass.http.register_view(SchwirlConfigView(store))
+        hass.http.register_view(SchwirlConfigView(store, hass))
         frontend_dir = Path(__file__).parent / "frontend"
         await hass.http.async_register_static_paths(
             [
