@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Schwirl einrichten",
-        "description": "Aktiviert den geschützten Endpoint /api/schwirl/config, den visuellen Sidebar-Konfigurator, Push-Reload und Live-Online-Sensoren für alle Wandpanels.",
+        "description": "Aktiviert den geschützten Endpoint /api/schwirl/config, den visuellen Sidebar-Konfigurator, Push-Reload und Live-Online-Sensoren für deine Wandpanels.",
         "data": {
           "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
           "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
@@ -18,9 +18,115 @@
     "step": {
       "init": {
         "title": "Schwirl-Optionen",
+        "description": "Passe die Sichtbarkeit des Sidebar-Konfigurators und das Offline-Timeout deiner Wandpanels an.",
         "data": {
           "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
           "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "panel_online": {
+        "name": "Online",
+        "state_attributes": {
+          "device_id": {
+            "name": "Geräte-ID"
+          },
+          "last_seen": {
+            "name": "Zuletzt gesehen"
+          },
+          "app_version": {
+            "name": "App-Version"
+          },
+          "form_factor": {
+            "name": "Formfaktor"
+          },
+          "is_device_owner": {
+            "name": "Device Owner (Kiosk)"
+          }
+        }
+      }
+    }
+  },
+  "selector": {
+    "alert_category": {
+      "options": {
+        "alert": "Warnung",
+        "doorbell": "Türklingel",
+        "intercom": "Intercom"
+      }
+    },
+    "alert_priority": {
+      "options": {
+        "high": "Hoch",
+        "normal": "Normal"
+      }
+    }
+  },
+  "services": {
+    "reload_config": {
+      "name": "Panel-Konfiguration neu laden",
+      "description": "Sendet sofort ein Konfigurations-Reload-Event an alle Schwirl-Wandpanels oder ein bestimmtes Panel.",
+      "fields": {
+        "device_id": {
+          "name": "Panel device_id",
+          "description": "Optionale Panel device_id (leer lassen, um alle Panels neu zu laden)."
+        }
+      }
+    },
+    "ring_doorbell": {
+      "name": "Türklingel-Kamera-Popup auslösen",
+      "description": "Weckt verbundene Schwirl-Panels auf und öffnet das Vollbild-Türklingel-Kamera-Popup.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Kamera-Entität",
+          "description": "Optionale Kamera-Entität für den Stream (Standard: doorbell.default_camera_entity_id)."
+        }
+      }
+    },
+    "broadcast": {
+      "name": "Intercom-Durchsage senden",
+      "description": "Sendet ein einseitiges Intercom-Broadcast-Event an deine Schwirl-Panels.",
+      "fields": {
+        "target_device_id": {
+          "name": "Ziel-Panel",
+          "description": "Ziel-device_id oder „all“, um die Durchsage an alle erlaubten Panels zu senden."
+        },
+        "from_display_name": {
+          "name": "Absendername",
+          "description": "Name, der auf den empfangenden Schwirl-Panels angezeigt wird."
+        }
+      }
+    },
+    "send_alert": {
+      "name": "Companion-Benachrichtigung senden",
+      "description": "Sendet ein schwirl_alert-Event für eine Hintergrundbenachrichtigung an Schwirl Companion-Geräte und Wandpanels.",
+      "fields": {
+        "title": {
+          "name": "Titel",
+          "description": "Überschrift der Benachrichtigung auf den empfangenden Geräten."
+        },
+        "message": {
+          "name": "Nachricht",
+          "description": "Erforderlicher, nicht leerer Nachrichtentext der Benachrichtigung."
+        },
+        "category": {
+          "name": "Kategorie",
+          "description": "Alarm-Kategorie für Benachrichtigungskanal und Aktionsverhalten."
+        },
+        "camera_entity_id": {
+          "name": "Kamera-Entität",
+          "description": "Optionale Kamera-Entität, die beim Antippen der Benachrichtigung geöffnet wird."
+        },
+        "target_device_id": {
+          "name": "Zielgerät",
+          "description": "Ziel-Schwirl device_id oder „all“, um alle verbundenen Geräte zu benachrichtigen."
+        },
+        "priority": {
+          "name": "Priorität",
+          "description": "Dringlichkeit der Benachrichtigung („Hoch“ weckt den Bildschirm und nutzt Heads-up-Benachrichtigungen)."
         }
       }
     }

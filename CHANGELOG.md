@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- Full English and German (informal "Du") localization across the entire integration:
+  - Backend Home Assistant translations (`strings.json`, `translations/en.json`, `translations/de.json`) covering config flow, options flow, `binary_sensor` presence entity & attributes (`binary_sensor.py`), selector option labels (`services.yaml`), and all 4 services (`reload_config`, `ring_doorbell`, `broadcast`, `send_alert`)
+  - Structured validation issues (`error_items` and `warning_items` with stable `code`, `path`, `params`, and English `message` fallback) in `validator.py` and WebSocket API responses while keeping `errors` and `warnings` 100% backwards-compatible
+  - Modular frontend i18n dictionary (`frontend/i18n.js`) with automatic Home Assistant language detection (`hass.language`), a persistent header `Auto / EN / DE` language switcher (`localStorage` key `schwirl_panel_language`), localized validation formatting (`formatValidationItem`), and full localization of `frontend/schwirl-panel.js` and `frontend/entity-helpers.js`
+- Plugin version reporting (`INTEGRATION_VERSION = "0.4.0"` returned as `integration_version` in `schwirl/config/get`) and compact `v0.4.0` version badge in the sidebar panel header
+- Unit tests verifying `integration_version == "0.4.0"`, structured `error_items`/`warning_items` in validator and WebSocket commands, 100% key parity across `strings.json`, `translations/en.json`, and `translations/de.json`, and 100% key/placeholder/validation-code parity between EN and DE in `frontend/i18n.js`
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

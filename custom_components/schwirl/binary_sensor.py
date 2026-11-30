@@ -72,7 +72,8 @@ class SchwirlPanelOnlineBinarySensor(BinarySensorEntity):
     """Represents whether a Schwirl wall panel is actively connected to Home Assistant."""
 
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
-    _attr_has_entity_name = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "panel_online"
     _attr_should_poll = False
 
     def __init__(
@@ -88,7 +89,6 @@ class SchwirlPanelOnlineBinarySensor(BinarySensorEntity):
 
         slug = normalize_device_slug(device_id)
         self._attr_unique_id = f"{entry_id}_{slug}_online"
-        self._attr_name = f"Schwirl {display_name} Online"
         self.entity_id = f"binary_sensor.{DOMAIN}_{slug}_online"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},

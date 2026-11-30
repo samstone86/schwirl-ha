@@ -1,17 +1,21 @@
 import {
-  TILE_TYPE_LABELS,
   createDefaultTile,
   escapeHtml,
+  getTileTypeEntries,
+  getTileTypeLabel,
   renderEntityDatalist,
 } from "./entity-helpers.js";
+import {
+  LANGUAGE_PREFERENCES,
+  detectHassLanguage,
+  formatValidationItem,
+  getStoredLanguagePreference,
+  resolveLanguage,
+  setStoredLanguagePreference,
+  t,
+} from "./i18n.js";
 
-const TABS = [
-  { id: "profiles", label: "Panels & Profiles" },
-  { id: "pages", label: "Pages & Tile Builder" },
-  { id: "intercom", label: "Intercom & Doorbell" },
-  { id: "theme", label: "Global Settings & Theme" },
-  { id: "raw", label: "Raw JSON" },
-];
+const TAB_IDS = ["profiles", "pages", "intercom", "theme", "raw"];
 
 const MAX_QUICK_PRESETS = 12;
 const MAX_ICE_SERVERS = 8;
@@ -28,7 +32,10 @@ class SchwirlConfigPanel extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._hass = null;
+    this._hassLanguage = null;
+    this._langPreference = getStoredLanguagePreference();
     this._panel = null;
+    this._integrationVersion = "";
     this._loaded = false;
     this._loading = false;
     this._saving = false;
@@ -39,25 +46,62 @@ class SchwirlConfigPanel extends HTMLElement {
     this._rawJsonDraft = "";
     this._etag = "";
     this._apiPath = "/api/schwirl/config";
-    this._validation = { is_valid: true, errors: [], warnings: [] };
+    this._validation = {
+      is_valid: true,
+      errors: [],
+      warnings: [],
+      error_items: [],
+      warning_items: [],
+    };
     this._presence = {};
     this._musicAssistantEntries = [];
     this._toast = null;
     this._dirty = false;
   }
 
+  _lang() {
+    return resolveLanguage(this._hass, this._langPreference);
+  }
+
+  _t(key, params = null) {
+    return t(key, this._lang(), params);
+  }
+
+  _setLanguagePreference(pref) {
+    const normalized = LANGUAGE_PREFERENCES.includes(pref) ? pref : "auto";
+    this._langPreference = normalized;
+    setStoredLanguagePreference(normalized);
+    this._render();
+  }
+
+  _versionLabel() {
+    const raw = this._integrationVersion || this._panel?.config?.version || "";
+    if (!raw) return "";
+    return raw.startsWith("v") ? raw : `v${raw}`;
+  }
+
   set hass(hass) {
     const first = !this._hass;
+    const prevLang = this._hassLanguage;
     this._hass = hass;
+    const nextLang = detectHassLanguage(hass);
+    this._hassLanguage = nextLang;
     if (first && hass) {
       this._loadFromBackend();
+    } else if (prevLang && prevLang !== nextLang && this._langPreference === "auto") {
+      this._render();
     }
   }
 
   set panel(panel) {
     this._panel = panel;
+    if (!this._integrationVersion && panel?.config?.version) {
+      this._integrationVersion = String(panel.config.version);
+    }
     if (this._hass && !this._loaded && !this._loading) {
       this._loadFromBackend();
+    } else if (this.isConnected) {
+      this._render();
     }
   }
 
@@ -71,11 +115,20 @@ class SchwirlConfigPanel extends HTMLElement {
     this._render();
     try {
       const result = await this._hass.callWS({ type: "schwirl/config/get" });
+      if (result.integration_version) {
+        this._integrationVersion = String(result.integration_version);
+      }
       this._config = result.config;
       this._rawJsonDraft = JSON.stringify(this._config, null, 2);
       this._etag = result.etag || "";
       this._apiPath = result.api_config_path || "/api/schwirl/config";
-      this._validation = result.validation || { is_valid: true, errors: [], warnings: [] };
+      this._validation = result.validation || {
+        is_valid: true,
+        errors: [],
+        warnings: [],
+        error_items: [],
+        warning_items: [],
+      };
       this._presence = result.presence || {};
       this._musicAssistantEntries = Array.isArray(result.music_assistant_entries)
         ? result.music_assistant_entries
@@ -83,7 +136,10 @@ class SchwirlConfigPanel extends HTMLElement {
       this._dirty = false;
       this._loaded = true;
     } catch (err) {
-      this._showToast(`Failed to load Schwirl config: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.load_failed", { error: err?.message || err }),
+        true
+      );
     } finally {
       this._loading = false;
       this._render();
@@ -98,10 +154,13 @@ class SchwirlConfigPanel extends HTMLElement {
         config: this._config,
       });
     } catch (err) {
+      const msg = String(err?.message || err);
       this._validation = {
         is_valid: false,
-        errors: [String(err?.message || err)],
+        errors: [msg],
         warnings: [],
+        error_items: [{ code: "", path: "", params: {}, message: msg }],
+        warning_items: [],
       };
     }
   }
@@ -112,7 +171,10 @@ class SchwirlConfigPanel extends HTMLElement {
       try {
         this._config = JSON.parse(this._rawJsonDraft);
       } catch (parseErr) {
-        this._showToast(`Invalid JSON syntax: ${parseErr.message}`, true);
+        this._showToast(
+          this._t("toast.invalid_json", { error: parseErr.message }),
+          true
+        );
         return;
       }
     }
@@ -125,16 +187,19 @@ class SchwirlConfigPanel extends HTMLElement {
       });
       this._validation = res.validation || this._validation;
       if (!res.saved) {
-        this._showToast("Validation failed — fix errors before saving.", true);
+        this._showToast(this._t("toast.validation_failed"), true);
       } else {
         this._config = res.config;
         this._rawJsonDraft = JSON.stringify(this._config, null, 2);
         this._etag = res.etag || this._etag;
         this._dirty = false;
-        this._showToast("Saved & pushed live reload to all Schwirl panels.");
+        this._showToast(this._t("toast.saved_and_pushed"));
       }
     } catch (err) {
-      this._showToast(`Save failed: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.save_failed", { error: err?.message || err }),
+        true
+      );
     } finally {
       this._saving = false;
       this._render();
@@ -149,11 +214,14 @@ class SchwirlConfigPanel extends HTMLElement {
       await this._hass.callWS(msg);
       this._showToast(
         deviceId
-          ? `Reload pushed to panel '${deviceId}'.`
-          : "Reload pushed to all Schwirl panels."
+          ? this._t("toast.reload_pushed_one", { deviceId })
+          : this._t("toast.reload_pushed_all")
       );
     } catch (err) {
-      this._showToast(`Reload push failed: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.reload_failed", { error: err?.message || err }),
+        true
+      );
     }
   }
 
@@ -164,9 +232,12 @@ class SchwirlConfigPanel extends HTMLElement {
       const msg = { type: "schwirl/test/doorbell" };
       if (cam) msg.camera_entity_id = cam;
       await this._hass.callWS(msg);
-      this._showToast("Doorbell test event fired to all Schwirl panels.");
+      this._showToast(this._t("toast.doorbell_fired"));
     } catch (err) {
-      this._showToast(`Doorbell test failed: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.doorbell_failed", { error: err?.message || err }),
+        true
+      );
     }
   }
 
@@ -174,33 +245,45 @@ class SchwirlConfigPanel extends HTMLElement {
     if (!this._hass) return;
     try {
       await this._hass.callService("schwirl", "send_alert", {
-        title: "Schwirl Test Alert",
-        message: "Background notifications are working!",
+        title: this._t("intercom.alerts.test_title"),
+        message: this._t("intercom.alerts.test_message"),
         category: "alert",
         priority: "high",
       });
-      this._showToast("Test Companion alert sent via schwirl.send_alert.");
+      this._showToast(this._t("toast.alert_sent"));
     } catch (err) {
-      this._showToast(`Test Companion alert failed: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.alert_failed", { error: err?.message || err }),
+        true
+      );
     }
   }
 
   async _resetDefaults() {
     if (!this._hass) return;
-    if (!window.confirm("Reset Schwirl configuration to built-in starter defaults?")) return;
+    if (!window.confirm(this._t("toast.reset_confirm"))) return;
     try {
       const res = await this._hass.callWS({ type: "schwirl/config/reset" });
       this._config = res.config;
       this._rawJsonDraft = JSON.stringify(this._config, null, 2);
       this._etag = res.etag || "";
-      this._validation = res.validation || { is_valid: true, errors: [], warnings: [] };
+      this._validation = res.validation || {
+        is_valid: true,
+        errors: [],
+        warnings: [],
+        error_items: [],
+        warning_items: [],
+      };
       this._selectedProfileIdx = 0;
       this._selectedPageIdx = 0;
       this._dirty = false;
-      this._showToast("Reset to default Schwirl configuration.");
+      this._showToast(this._t("toast.reset_done"));
       this._render();
     } catch (err) {
-      this._showToast(`Reset failed: ${err?.message || err}`, true);
+      this._showToast(
+        this._t("toast.reset_failed", { error: err?.message || err }),
+        true
+      );
     }
   }
 
@@ -292,20 +375,55 @@ class SchwirlConfigPanel extends HTMLElement {
         allow_broadcast: prev?.allow_broadcast ?? prof.form_factor !== "compact",
       };
     });
-    this._showToast("Synced intercom peers from configured profiles.");
+    this._showToast(this._t("toast.peers_synced"));
     this._markDirty();
+  }
+
+  _renderLanguageSwitch() {
+    const pref = this._langPreference;
+    return `
+      <div class="lang-switch" role="group" aria-label="${escapeHtml(this._t("header.lang_aria"))}">
+        ${LANGUAGE_PREFERENCES.map((code) => {
+          const active = pref === code ? "active" : "";
+          const label = this._t(`header.lang_${code}`);
+          return `<button type="button" class="lang-btn ${active}" data-lang-pref="${code}" aria-pressed="${
+            pref === code ? "true" : "false"
+          }">${escapeHtml(label)}</button>`;
+        }).join("")}
+      </div>
+    `;
   }
 
   _render() {
     const root = this.shadowRoot;
     if (!root) return;
 
-    const val = this._validation || { is_valid: true, errors: [], warnings: [] };
+    const val = this._validation || {
+      is_valid: true,
+      errors: [],
+      warnings: [],
+      error_items: [],
+      warning_items: [],
+    };
+    const errorCount = (val.error_items?.length || val.errors?.length || 0);
+    const warningCount = (val.warning_items?.length || val.warnings?.length || 0);
     const statusBadge = !val.is_valid
-      ? `<span class="badge error">${val.errors.length} Error(s)</span>`
-      : val.warnings?.length
-        ? `<span class="badge warn">${val.warnings.length} Warning(s)</span>`
-        : `<span class="badge ok">Valid Schema</span>`;
+      ? `<span class="badge error">${escapeHtml(
+          this._t(
+            errorCount === 1 ? "header.status.errors_one" : "header.status.errors_many",
+            { count: errorCount }
+          )
+        )}</span>`
+      : warningCount
+        ? `<span class="badge warn">${escapeHtml(
+            this._t(
+              warningCount === 1 ? "header.status.warnings_one" : "header.status.warnings_many",
+              { count: warningCount }
+            )
+          )}</span>`
+        : `<span class="badge ok">${escapeHtml(this._t("header.status.valid"))}</span>`;
+
+    const versionLabel = this._versionLabel();
 
     root.innerHTML = `
       <style>
@@ -331,11 +449,26 @@ class SchwirlConfigPanel extends HTMLElement {
         .brand-mark {
           width: 42px; height: 42px; border-radius: 14px; background: var(--schwirl-accent);
           color: var(--schwirl-accent-text); display: grid; place-items: center;
-          font-weight: 800; font-size: 20px;
+          font-weight: 800; font-size: 20px; flex-shrink: 0;
         }
+        .brand-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
         .brand h1 { margin: 0; font-size: 20px; font-weight: 700; }
         .brand p { margin: 2px 0 0; font-size: 13px; color: var(--secondary-text-color, #9aa4b2); }
         .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .lang-switch {
+          display: inline-flex; align-items: center; padding: 2px; border-radius: 999px;
+          background: var(--primary-background-color, #111417);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
+        }
+        .lang-btn {
+          border: none; background: transparent; color: var(--secondary-text-color, #9aa4b2);
+          padding: 4px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+          cursor: pointer; line-height: 1.2;
+        }
+        .lang-btn:hover { color: var(--primary-text-color, #f1f5f9); }
+        .lang-btn.active {
+          background: var(--schwirl-accent); color: var(--schwirl-accent-text);
+        }
         .tabs {
           display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
         }
@@ -361,6 +494,12 @@ class SchwirlConfigPanel extends HTMLElement {
         .badge {
           padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
           display: inline-flex; align-items: center; gap: 6px;
+        }
+        .badge.version {
+          padding: 2px 8px; font-size: 11px; font-weight: 700;
+          background: rgba(233,169,75,0.16); color: var(--schwirl-accent);
+          border: 1px solid rgba(233,169,75,0.35);
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         }
         .badge.ok { background: rgba(34,197,94,0.18); color: #4ade80; }
         .badge.warn { background: rgba(245,158,11,0.2); color: #fbbf24; }
@@ -480,18 +619,22 @@ class SchwirlConfigPanel extends HTMLElement {
           <div class="brand">
             <div class="brand-mark">S</div>
             <div>
-              <h1>Schwirl Wall Panel Configurator</h1>
-              <p>Endpoint: <code>${escapeHtml(this._apiPath)}</code> (Bearer Auth) • ETag <code>${escapeHtml(this._etag || "—")}</code></p>
+              <div class="brand-title-row">
+                <h1>${escapeHtml(this._t("header.title"))}</h1>
+                ${versionLabel ? `<span class="badge version" id="plugin-version-badge">${escapeHtml(versionLabel)}</span>` : ""}
+              </div>
+              <p>${escapeHtml(this._t("header.endpoint"))}: <code>${escapeHtml(this._apiPath)}</code> (${escapeHtml(this._t("header.bearer_auth"))}) • ${escapeHtml(this._t("header.etag"))} <code>${escapeHtml(this._etag || "—")}</code></p>
             </div>
           </div>
           <div class="actions">
+            ${this._renderLanguageSwitch()}
             ${statusBadge}
-            ${this._dirty ? `<span class="badge warn">Unsaved Changes</span>` : ""}
-            <button class="btn" id="btn-refresh">Refresh</button>
-            <button class="btn" id="btn-push">Push Reload</button>
-            <button class="btn" id="btn-export">Export JSON</button>
+            ${this._dirty ? `<span class="badge warn">${escapeHtml(this._t("header.status.unsaved"))}</span>` : ""}
+            <button class="btn" id="btn-refresh">${escapeHtml(this._t("header.btn.refresh"))}</button>
+            <button class="btn" id="btn-push">${escapeHtml(this._t("header.btn.push_reload"))}</button>
+            <button class="btn" id="btn-export">${escapeHtml(this._t("header.btn.export_json"))}</button>
             <button class="btn primary" id="btn-save" ${this._saving ? "disabled" : ""}>
-              ${this._saving ? "Saving…" : "Save & Push"}
+              ${escapeHtml(this._saving ? this._t("header.btn.saving") : this._t("header.btn.save"))}
             </button>
           </div>
         </div>
@@ -499,13 +642,19 @@ class SchwirlConfigPanel extends HTMLElement {
         ${this._renderValidationBanners()}
 
         <div class="tabs">
-          ${TABS.map(
-            (t) =>
-              `<button class="tab ${this._activeTab === t.id ? "active" : ""}" data-tab="${t.id}">${t.label}</button>`
+          ${TAB_IDS.map(
+            (tabId) =>
+              `<button class="tab ${this._activeTab === tabId ? "active" : ""}" data-tab="${tabId}">${escapeHtml(
+                this._t(`tabs.${tabId}`)
+              )}</button>`
           ).join("")}
         </div>
 
-        ${this._loading || !this._config ? `<div class="card">Loading Schwirl configuration…</div>` : this._renderActiveTab()}
+        ${
+          this._loading || !this._config
+            ? `<div class="card">${escapeHtml(this._t("header.loading"))}</div>`
+            : this._renderActiveTab()
+        }
       </div>
 
       ${this._toast ? `<div class="toast ${this._toast.isError ? "error" : ""}">${escapeHtml(this._toast.message)}</div>` : ""}
@@ -517,16 +666,28 @@ class SchwirlConfigPanel extends HTMLElement {
   _renderValidationBanners() {
     const val = this._validation;
     if (!val) return "";
+    const lang = this._lang();
+    const errorEntries = Array.isArray(val.error_items) && val.error_items.length
+      ? val.error_items.map((item) => formatValidationItem(item, lang))
+      : Array.isArray(val.errors)
+        ? val.errors
+        : [];
+    const warningEntries = Array.isArray(val.warning_items) && val.warning_items.length
+      ? val.warning_items.map((item) => formatValidationItem(item, lang))
+      : Array.isArray(val.warnings)
+        ? val.warnings
+        : [];
+
     let html = "";
-    if (val.errors?.length) {
-      html += `<div class="alert error"><strong>Validation Errors:</strong><ul>${val.errors
-        .map((e) => `<li>${escapeHtml(e)}</li>`)
-        .join("")}</ul></div>`;
+    if (errorEntries.length) {
+      html += `<div class="alert error"><strong>${escapeHtml(
+        this._t("banner.validation_errors")
+      )}</strong><ul>${errorEntries.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div>`;
     }
-    if (val.warnings?.length) {
-      html += `<div class="alert warn"><strong>Warnings:</strong><ul>${val.warnings
-        .map((w) => `<li>${escapeHtml(w)}</li>`)
-        .join("")}</ul></div>`;
+    if (warningEntries.length) {
+      html += `<div class="alert warn"><strong>${escapeHtml(
+        this._t("banner.warnings")
+      )}</strong><ul>${warningEntries.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>`;
     }
     return html;
   }
@@ -559,49 +720,49 @@ class SchwirlConfigPanel extends HTMLElement {
               <div class="row">
                 <strong>${escapeHtml(p.display_name || p.device_id)}</strong>
                 <span class="badge ${pres.is_online ? "online" : "offline"}">
-                  ${pres.is_online ? "Online" : "Offline"}
+                  ${escapeHtml(this._t(pres.is_online ? "presence.online" : "presence.offline"))}
                 </span>
               </div>
               <div class="row">
-                <button class="btn sm" data-action="edit-pages" data-idx="${idx}">Edit Pages</button>
-                <button class="btn sm" data-action="push-one" data-device="${escapeHtml(p.device_id)}">Push Reload</button>
-                <button class="btn sm danger" data-action="del-profile" data-idx="${idx}" ${profiles.length <= 1 ? "disabled" : ""}>Delete</button>
+                <button class="btn sm" data-action="edit-pages" data-idx="${idx}">${escapeHtml(this._t("profiles.btn.edit_pages"))}</button>
+                <button class="btn sm" data-action="push-one" data-device="${escapeHtml(p.device_id)}">${escapeHtml(this._t("profiles.btn.push_reload"))}</button>
+                <button class="btn sm danger" data-action="del-profile" data-idx="${idx}" ${profiles.length <= 1 ? "disabled" : ""}>${escapeHtml(this._t("profiles.btn.delete"))}</button>
               </div>
             </div>
             <div class="row">
               <div class="field">
-                <label>device_id (Android Onboarding)</label>
+                <label>${escapeHtml(this._t("profiles.field.device_id"))}</label>
                 <input data-prof-field="device_id" data-idx="${idx}" value="${escapeHtml(p.device_id)}" />
               </div>
               <div class="field">
-                <label>Display Name</label>
+                <label>${escapeHtml(this._t("profiles.field.display_name"))}</label>
                 <input data-prof-field="display_name" data-idx="${idx}" value="${escapeHtml(p.display_name)}" />
               </div>
             </div>
             <div class="row">
               <div class="field">
-                <label>Form Factor</label>
+                <label>${escapeHtml(this._t("profiles.field.form_factor"))}</label>
                 <select data-prof-field="form_factor" data-idx="${idx}">
-                  <option value="compact" ${p.form_factor === "compact" ? "selected" : ""}>Compact (4–6")</option>
-                  <option value="medium" ${p.form_factor === "medium" ? "selected" : ""}>Medium (7–8")</option>
-                  <option value="expanded" ${p.form_factor === "expanded" ? "selected" : ""}>Expanded (10–13")</option>
+                  <option value="compact" ${p.form_factor === "compact" ? "selected" : ""}>${escapeHtml(this._t("form_factor.compact"))}</option>
+                  <option value="medium" ${p.form_factor === "medium" ? "selected" : ""}>${escapeHtml(this._t("form_factor.medium"))}</option>
+                  <option value="expanded" ${p.form_factor === "expanded" ? "selected" : ""}>${escapeHtml(this._t("form_factor.expanded"))}</option>
                 </select>
               </div>
               <div class="field">
-                <label>Idle Strategy</label>
+                <label>${escapeHtml(this._t("profiles.field.idle_strategy"))}</label>
                 <select data-prof-field="idle_strategy" data-idx="${idx}">
-                  <option value="backlight_zero" ${p.idle_strategy === "backlight_zero" ? "selected" : ""}>Backlight Zero (safe Touch-Wake)</option>
-                  <option value="screen_off" ${p.idle_strategy === "screen_off" ? "selected" : ""}>Hardware Screen Off</option>
+                  <option value="backlight_zero" ${p.idle_strategy === "backlight_zero" ? "selected" : ""}>${escapeHtml(this._t("idle_strategy.backlight_zero"))}</option>
+                  <option value="screen_off" ${p.idle_strategy === "screen_off" ? "selected" : ""}>${escapeHtml(this._t("idle_strategy.screen_off"))}</option>
                 </select>
               </div>
               <div class="field">
-                <label>Idle Timeout (s)</label>
+                <label>${escapeHtml(this._t("profiles.field.idle_timeout"))}</label>
                 <input type="number" min="10" data-prof-field="idle_timeout_seconds" data-idx="${idx}" value="${p.idle_timeout_seconds ?? 120}" />
               </div>
             </div>
             <p style="margin:6px 0 0; font-size:12px; color: var(--secondary-text-color, #9aa4b2);">
-              Android Setup: Config Path <code>${escapeHtml(this._apiPath)}</code> • Device ID <code>${escapeHtml(p.device_id)}</code>
-              ${pres.last_seen ? ` • Last seen: ${escapeHtml(pres.last_seen)}` : ""}
+              ${escapeHtml(this._t("profiles.android_setup"))} <code>${escapeHtml(this._apiPath)}</code> • ${escapeHtml(this._t("profiles.device_id_label"))} <code>${escapeHtml(p.device_id)}</code>
+              ${pres.last_seen ? ` • ${escapeHtml(this._t("presence.last_seen", { timestamp: pres.last_seen }))}` : ""}
             </p>
           </div>
         `;
@@ -611,7 +772,7 @@ class SchwirlConfigPanel extends HTMLElement {
     return `
       <div class="row" style="justify-content: space-between; margin-bottom: 14px;">
         <div class="field" style="max-width: 300px; margin: 0;">
-          <label>Default Fallback Profile</label>
+          <label>${escapeHtml(this._t("profiles.default_fallback"))}</label>
           <select id="select-default-profile">
             ${profiles
               .map(
@@ -621,38 +782,42 @@ class SchwirlConfigPanel extends HTMLElement {
               .join("")}
           </select>
         </div>
-        <button class="btn primary" id="btn-add-profile">+ Add Wall Panel Profile</button>
+        <button class="btn primary" id="btn-add-profile">${escapeHtml(this._t("profiles.btn.add"))}</button>
       </div>
       <div class="grid-2">${cards}</div>
     `;
   }
 
   _renderPagesTab() {
+    const lang = this._lang();
     const profiles = this._config.profiles || [];
     const profile = this._selectedProfile();
     const page = this._selectedPage();
-    if (!profile || !page) return `<div class="card">No profiles configured.</div>`;
+    if (!profile || !page) {
+      return `<div class="card">${escapeHtml(this._t("pages.no_profiles"))}</div>`;
+    }
 
     const tileCards = (page.tiles || [])
       .map((tile, tIdx) => this._renderTileEditor(tile, tIdx, page.tiles.length))
       .join("");
+    const shortFormFactor = this._t(`form_factor.short.${profile.form_factor}`) || profile.form_factor;
 
     return `
       <div class="card">
         <div class="row">
           <div class="field">
-            <label>Panel Profile</label>
+            <label>${escapeHtml(this._t("pages.field.profile"))}</label>
             <select id="builder-profile-select">
               ${profiles
-                .map(
-                  (p, i) =>
-                    `<option value="${i}" ${i === this._selectedProfileIdx ? "selected" : ""}>${escapeHtml(p.display_name)} (${escapeHtml(p.form_factor)})</option>`
-                )
+                .map((p, i) => {
+                  const ffLabel = this._t(`form_factor.short.${p.form_factor}`) || p.form_factor;
+                  return `<option value="${i}" ${i === this._selectedProfileIdx ? "selected" : ""}>${escapeHtml(p.display_name)} (${escapeHtml(ffLabel)})</option>`;
+                })
                 .join("")}
             </select>
           </div>
           <div class="field">
-            <label>Page</label>
+            <label>${escapeHtml(this._t("pages.field.page"))}</label>
             <select id="builder-page-select">
               ${(profile.pages || [])
                 .map(
@@ -663,11 +828,11 @@ class SchwirlConfigPanel extends HTMLElement {
             </select>
           </div>
           <div class="field" style="max-width: 140px;">
-            <label>Max Columns</label>
+            <label>${escapeHtml(this._t("pages.field.max_columns"))}</label>
             <input type="number" min="1" max="4" id="builder-page-cols" value="${page.max_columns ?? 4}" />
           </div>
-          <button class="btn sm" id="btn-add-page">+ Add Page</button>
-          <button class="btn sm danger" id="btn-del-page" ${(profile.pages || []).length <= 1 ? "disabled" : ""}>Delete Page</button>
+          <button class="btn sm" id="btn-add-page">${escapeHtml(this._t("pages.btn.add_page"))}</button>
+          <button class="btn sm danger" id="btn-del-page" ${(profile.pages || []).length <= 1 ? "disabled" : ""}>${escapeHtml(this._t("pages.btn.delete_page"))}</button>
         </div>
       </div>
 
@@ -675,14 +840,14 @@ class SchwirlConfigPanel extends HTMLElement {
         <div>
           <div class="card">
             <div class="tile-head">
-              <h2>Tiles on "${escapeHtml(page.title)}" (${page.tiles.length})</h2>
+              <h2>${escapeHtml(this._t("pages.tiles_heading", { title: page.title, count: page.tiles.length }))}</h2>
               <div class="row">
                 <select id="select-new-tile-type" style="padding:7px 10px; border-radius:10px; background:var(--primary-background-color,#111417); color:var(--primary-text-color,#fff); border:1px solid var(--divider-color,rgba(255,255,255,0.16));">
-                  ${Object.entries(TILE_TYPE_LABELS)
-                    .map(([k, v]) => `<option value="${k}">${v}</option>`)
+                  ${getTileTypeEntries(lang)
+                    .map(([k, v]) => `<option value="${escapeHtml(k)}">${escapeHtml(v)}</option>`)
                     .join("")}
                 </select>
-                <button class="btn primary sm" id="btn-add-tile">+ Add Tile</button>
+                <button class="btn primary sm" id="btn-add-tile">${escapeHtml(this._t("pages.btn.add_tile"))}</button>
               </div>
             </div>
             ${tileCards}
@@ -691,7 +856,7 @@ class SchwirlConfigPanel extends HTMLElement {
 
         <div>
           <div class="card">
-            <h2>Live ${escapeHtml(profile.form_factor.toUpperCase())} Preview</h2>
+            <h2>${escapeHtml(this._t("pages.preview_heading", { formFactor: shortFormFactor.toUpperCase() }))}</h2>
             ${this._renderLivePreview(profile, page)}
           </div>
         </div>
@@ -700,6 +865,7 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _renderTileEditor(tile, idx, total) {
+    const lang = this._lang();
     const type = tile.type;
     const dlMap = {
       light: "dl-light",
@@ -715,8 +881,8 @@ class SchwirlConfigPanel extends HTMLElement {
     if (["light", "climate", "switch", "scene", "media", "camera"].includes(type)) {
       extraFields += `
         <div class="field">
-          <label>Home Assistant Entity ID</label>
-          <input list="${dlMap[type] || "dl-all"}" data-tile-field="entity_id" data-tidx="${idx}" value="${escapeHtml(tile.entity_id || "")}" placeholder="domain.entity_id" />
+          <label>${escapeHtml(this._t("tile.field.entity_id"))}</label>
+          <input list="${dlMap[type] || "dl-all"}" data-tile-field="entity_id" data-tidx="${idx}" value="${escapeHtml(tile.entity_id || "")}" placeholder="${escapeHtml(this._t("tile.placeholder.entity_id"))}" />
         </div>
       `;
     }
@@ -731,12 +897,12 @@ class SchwirlConfigPanel extends HTMLElement {
               (member, gIdx) => `
               <span class="chip">
                 <span>${escapeHtml(member)}</span>
-                <button type="button" class="chip-remove" data-media-gm-remove="${idx}" data-gm-idx="${gIdx}" title="Remove speaker">✕</button>
+                <button type="button" class="chip-remove" data-media-gm-remove="${idx}" data-gm-idx="${gIdx}" title="${escapeHtml(this._t("tile.media.remove_speaker_title"))}">✕</button>
               </span>
             `
             )
             .join("")}</div>`
-        : `<p class="hint" style="margin-bottom: 8px;">No multi-room group members configured.</p>`;
+        : `<p class="hint" style="margin-bottom: 8px;">${escapeHtml(this._t("tile.media.no_group_members"))}</p>`;
 
       const presetRows = presets.length
         ? presets
@@ -744,48 +910,48 @@ class SchwirlConfigPanel extends HTMLElement {
               (preset, pIdx) => `
               <div class="preset-row">
                 <div class="tile-head" style="margin-bottom: 8px;">
-                  <strong style="font-size: 12.5px;">Preset #${pIdx + 1}</strong>
-                  <button type="button" class="btn sm danger" data-media-preset-del="${idx}" data-pidx="${pIdx}">Remove</button>
+                  <strong style="font-size: 12.5px;">${escapeHtml(this._t("tile.media.preset_heading", { index: pIdx + 1 }))}</strong>
+                  <button type="button" class="btn sm danger" data-media-preset-del="${idx}" data-pidx="${pIdx}">${escapeHtml(this._t("tile.media.btn_remove"))}</button>
                 </div>
                 <div class="row">
                   <div class="field">
-                    <label>Label</label>
-                    <input data-preset-field="label" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.label || "")}" placeholder="Chill Jazz" />
+                    <label>${escapeHtml(this._t("tile.media.field.label"))}</label>
+                    <input data-preset-field="label" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.label || "")}" placeholder="${escapeHtml(this._t("tile.media.placeholder.label"))}" />
                   </div>
                   <div class="field">
-                    <label>Media ID / Name / URI</label>
-                    <input data-preset-field="media_id" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.media_id || "")}" placeholder="spotify://playlist/... or Radio Name" />
+                    <label>${escapeHtml(this._t("tile.media.field.media_id"))}</label>
+                    <input data-preset-field="media_id" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.media_id || "")}" placeholder="${escapeHtml(this._t("tile.media.placeholder.media_id"))}" />
                   </div>
                 </div>
                 <div class="row">
                   <div class="field">
-                    <label>Media Type</label>
+                    <label>${escapeHtml(this._t("tile.media.field.media_type"))}</label>
                     <select data-preset-field="media_type" data-tidx="${idx}" data-pidx="${pIdx}">
-                      <option value="" ${!preset.media_type ? "selected" : ""}>(Auto)</option>
+                      <option value="" ${!preset.media_type ? "selected" : ""}>${escapeHtml(this._t("tile.media.option.auto"))}</option>
                       ${MUSIC_MEDIA_TYPES.map(
                         (mt) =>
-                          `<option value="${mt}" ${preset.media_type === mt ? "selected" : ""}>${mt.charAt(0).toUpperCase() + mt.slice(1)}</option>`
+                          `<option value="${mt}" ${preset.media_type === mt ? "selected" : ""}>${escapeHtml(this._t(`media_type.${mt}`))}</option>`
                       ).join("")}
                     </select>
                   </div>
                   <div class="field">
-                    <label>Enqueue Mode</label>
+                    <label>${escapeHtml(this._t("tile.media.field.enqueue"))}</label>
                     <select data-preset-field="enqueue" data-tidx="${idx}" data-pidx="${pIdx}">
-                      <option value="" ${!preset.enqueue ? "selected" : ""}>(Global Default)</option>
+                      <option value="" ${!preset.enqueue ? "selected" : ""}>${escapeHtml(this._t("tile.media.option.global_default"))}</option>
                       ${MUSIC_ENQUEUE_MODES.map(
                         (em) =>
-                          `<option value="${em}" ${preset.enqueue === em ? "selected" : ""}>${em.charAt(0).toUpperCase() + em.slice(1)}</option>`
+                          `<option value="${em}" ${preset.enqueue === em ? "selected" : ""}>${escapeHtml(this._t(`enqueue_mode.${em}`))}</option>`
                       ).join("")}
                     </select>
                   </div>
                   <div class="field" style="max-width: 140px;">
-                    <label>Icon (optional)</label>
+                    <label>${escapeHtml(this._t("tile.media.field.icon"))}</label>
                     <input data-preset-field="icon" data-tidx="${idx}" data-pidx="${pIdx}" value="${escapeHtml(preset.icon || "")}" placeholder="radio" />
                   </div>
                   <div class="field" style="flex: 0 0 auto; justify-content: flex-end;">
                     <label class="toggle-row" style="margin-top: 16px;">
                       <input type="checkbox" data-preset-bool="radio_mode" data-tidx="${idx}" data-pidx="${pIdx}" ${preset.radio_mode === true ? "checked" : ""} />
-                      <span>Radio Mode</span>
+                      <span>${escapeHtml(this._t("tile.media.field.radio_mode"))}</span>
                     </label>
                   </div>
                 </div>
@@ -793,29 +959,29 @@ class SchwirlConfigPanel extends HTMLElement {
             `
             )
             .join("")
-        : `<p class="hint">No quick presets yet. Add up to ${MAX_QUICK_PRESETS} one-tap Music Assistant presets.</p>`;
+        : `<p class="hint">${escapeHtml(this._t("tile.media.no_presets", { max: MAX_QUICK_PRESETS }))}</p>`;
 
       extraFields += `
         <div class="sub-section">
           <label class="toggle-row">
             <input type="checkbox" data-tile-bool="music_assistant_enabled" data-tidx="${idx}" ${maEnabled ? "checked" : ""} />
-            <span>Enable Music Assistant controls on this Media tile</span>
+            <span>${escapeHtml(this._t("tile.media.enable_ma"))}</span>
           </label>
         </div>
 
         <div class="sub-section">
-          <h3>Multi-Room Group Members</h3>
+          <h3>${escapeHtml(this._t("tile.media.group_members_heading"))}</h3>
           ${memberChips}
           <div class="row">
-            <input list="dl-media" data-media-gm-input="${idx}" placeholder="media_player.kitchen" style="flex: 1; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--divider-color, rgba(255,255,255,0.16)); background: var(--primary-background-color, #111417); color: var(--primary-text-color, #f8fafc); font-size: 13px;" />
-            <button type="button" class="btn sm" data-media-gm-add="${idx}">+ Add Speaker</button>
+            <input list="dl-media" data-media-gm-input="${idx}" placeholder="${escapeHtml(this._t("tile.media.placeholder_speaker"))}" style="flex: 1; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--divider-color, rgba(255,255,255,0.16)); background: var(--primary-background-color, #111417); color: var(--primary-text-color, #f8fafc); font-size: 13px;" />
+            <button type="button" class="btn sm" data-media-gm-add="${idx}">${escapeHtml(this._t("tile.media.btn_add_speaker"))}</button>
           </div>
         </div>
 
         <div class="sub-section">
           <div class="tile-head" style="margin-bottom: 8px;">
-            <h3 style="margin: 0;">Quick Presets (${presets.length}/${MAX_QUICK_PRESETS})</h3>
-            <button type="button" class="btn sm" data-media-preset-add="${idx}" ${presets.length >= MAX_QUICK_PRESETS ? "disabled" : ""}>+ Add Preset</button>
+            <h3 style="margin: 0;">${escapeHtml(this._t("tile.media.presets_heading", { count: presets.length, max: MAX_QUICK_PRESETS }))}</h3>
+            <button type="button" class="btn sm" data-media-preset-add="${idx}" ${presets.length >= MAX_QUICK_PRESETS ? "disabled" : ""}>${escapeHtml(this._t("tile.media.btn_add_preset"))}</button>
           </div>
           ${presetRows}
         </div>
@@ -825,7 +991,7 @@ class SchwirlConfigPanel extends HTMLElement {
       extraFields += `
         <div class="row">
           <div class="field">
-            <label>Stream Type</label>
+            <label>${escapeHtml(this._t("tile.camera.field.stream_type"))}</label>
             <select data-tile-field="stream_type" data-tidx="${idx}">
               <option value="hls" ${tile.stream_type === "hls" ? "selected" : ""}>HLS</option>
               <option value="rtsp" ${tile.stream_type === "rtsp" ? "selected" : ""}>RTSP</option>
@@ -833,7 +999,7 @@ class SchwirlConfigPanel extends HTMLElement {
             </select>
           </div>
           <div class="field">
-            <label>Snapshot Interval (s)</label>
+            <label>${escapeHtml(this._t("tile.camera.field.snapshot_interval"))}</label>
             <input type="number" min="2" data-tile-field="snapshot_interval_seconds" data-tidx="${idx}" value="${tile.snapshot_interval_seconds ?? 10}" />
           </div>
         </div>
@@ -843,11 +1009,11 @@ class SchwirlConfigPanel extends HTMLElement {
       extraFields += `
         <div class="row">
           <div class="field">
-            <label>Weather Entity (optional)</label>
+            <label>${escapeHtml(this._t("tile.weather.field.weather_entity"))}</label>
             <input list="dl-weather" data-tile-field="weather_entity_id" data-tidx="${idx}" value="${escapeHtml(tile.weather_entity_id || "")}" />
           </div>
           <div class="field">
-            <label>Indoor Temp Sensor (optional)</label>
+            <label>${escapeHtml(this._t("tile.weather.field.indoor_temp"))}</label>
             <input list="dl-sensor" data-tile-field="indoor_temp_entity_id" data-tidx="${idx}" value="${escapeHtml(tile.indoor_temp_entity_id || "")}" />
           </div>
         </div>
@@ -858,17 +1024,17 @@ class SchwirlConfigPanel extends HTMLElement {
       extraFields += `
         <div class="row">
           <div class="field">
-            <label>Action</label>
+            <label>${escapeHtml(this._t("tile.intercom.field.action"))}</label>
             <select data-tile-field="action" data-tidx="${idx}">
-              <option value="call" ${tile.action === "call" ? "selected" : ""}>Call Peer</option>
-              <option value="broadcast" ${tile.action === "broadcast" ? "selected" : ""}>Broadcast</option>
-              <option value="toggle_dnd" ${tile.action === "toggle_dnd" ? "selected" : ""}>Toggle DND</option>
+              <option value="call" ${tile.action === "call" ? "selected" : ""}>${escapeHtml(this._t("tile.intercom.action.call"))}</option>
+              <option value="broadcast" ${tile.action === "broadcast" ? "selected" : ""}>${escapeHtml(this._t("tile.intercom.action.broadcast"))}</option>
+              <option value="toggle_dnd" ${tile.action === "toggle_dnd" ? "selected" : ""}>${escapeHtml(this._t("tile.intercom.action.toggle_dnd"))}</option>
             </select>
           </div>
           <div class="field">
-            <label>Target Panel (for Call)</label>
+            <label>${escapeHtml(this._t("tile.intercom.field.target_panel"))}</label>
             <select data-tile-field="target_device_id" data-tidx="${idx}">
-              <option value="">(All / None)</option>
+              <option value="">${escapeHtml(this._t("tile.intercom.option.all_none"))}</option>
               ${peers
                 .map(
                   (pr) =>
@@ -884,7 +1050,7 @@ class SchwirlConfigPanel extends HTMLElement {
     return `
       <div class="tile-item">
         <div class="tile-head">
-          <strong>${escapeHtml(TILE_TYPE_LABELS[type] || type)} • ${escapeHtml(tile.label || tile.id)}</strong>
+          <strong>${escapeHtml(getTileTypeLabel(type, lang))} • ${escapeHtml(tile.label || tile.id)}</strong>
           <div class="row">
             <button class="btn sm" data-tile-move="up" data-tidx="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
             <button class="btn sm" data-tile-move="down" data-tidx="${idx}" ${idx === total - 1 ? "disabled" : ""}>↓</button>
@@ -893,15 +1059,15 @@ class SchwirlConfigPanel extends HTMLElement {
         </div>
         <div class="row">
           <div class="field">
-            <label>Label (Guest-friendly)</label>
+            <label>${escapeHtml(this._t("tile.field.label"))}</label>
             <input data-tile-field="label" data-tidx="${idx}" value="${escapeHtml(tile.label || "")}" />
           </div>
           <div class="field" style="max-width: 110px;">
-            <label>Column Span</label>
+            <label>${escapeHtml(this._t("tile.field.column_span"))}</label>
             <input type="number" min="1" max="2" data-tile-field="column_span" data-tidx="${idx}" value="${tile.column_span ?? tile.span ?? 1}" />
           </div>
           <div class="field" style="max-width: 160px;">
-            <label>Icon Name</label>
+            <label>${escapeHtml(this._t("tile.field.icon"))}</label>
             <input data-tile-field="icon" data-tidx="${idx}" value="${escapeHtml(tile.icon || "")}" />
           </div>
         </div>
@@ -911,6 +1077,7 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _renderLivePreview(profile, page) {
+    const lang = this._lang();
     const cols =
       profile.form_factor === "compact"
         ? Math.min(2, page.max_columns || 2)
@@ -919,14 +1086,14 @@ class SchwirlConfigPanel extends HTMLElement {
           : Math.min(4, page.max_columns || 4);
 
     const tilesHtml = (page.tiles || [])
-      .map((t) => {
-        const span = Math.min(cols, Math.max(1, Number(t.column_span ?? t.span) || 1));
-        const liveState = t.entity_id && this._hass?.states?.[t.entity_id]?.state;
+      .map((tItem) => {
+        const span = Math.min(cols, Math.max(1, Number(tItem.column_span ?? tItem.span) || 1));
+        const liveState = tItem.entity_id && this._hass?.states?.[tItem.entity_id]?.state;
         const isActive = liveState === "on" || liveState === "playing" || liveState === "heat";
         return `
           <div class="preview-tile ${isActive ? "accent" : ""}" style="grid-column: span ${span};">
-            <div class="preview-title">${escapeHtml(t.label || t.id)}</div>
-            <div class="preview-sub">${escapeHtml(t.type)}${liveState ? ` • ${escapeHtml(liveState)}` : ""}</div>
+            <div class="preview-title">${escapeHtml(tItem.label || tItem.id)}</div>
+            <div class="preview-sub">${escapeHtml(getTileTypeLabel(tItem.type, lang))}${liveState ? ` • ${escapeHtml(liveState)}` : ""}</div>
           </div>
         `;
       })
@@ -936,7 +1103,7 @@ class SchwirlConfigPanel extends HTMLElement {
       <div class="preview-frame ${escapeHtml(profile.form_factor)}">
         <div style="display:flex; justify-content:space-between; font-size:12px; opacity:0.85;">
           <span>● ${escapeHtml(profile.display_name)}</span>
-          <span>${cols} cols • ${page.tiles.length} tiles</span>
+          <span>${escapeHtml(this._t("pages.preview_meta", { cols, count: page.tiles.length }))}</span>
         </div>
         <div class="preview-grid" style="grid-template-columns: repeat(${cols}, minmax(0, 1fr));">
           ${tilesHtml}
@@ -952,7 +1119,10 @@ class SchwirlConfigPanel extends HTMLElement {
       ice_servers: [],
       peers: [],
     };
-    const doorbell = this._config.doorbell || { event_name: "kiosk_doorbell_ring", auto_dismiss_seconds: 60 };
+    const doorbell = this._config.doorbell || {
+      event_name: "kiosk_doorbell_ring",
+      auto_dismiss_seconds: 60,
+    };
     const peers = intercom.peers || [];
     const iceServers = Array.isArray(intercom.ice_servers) ? intercom.ice_servers : [];
 
@@ -962,50 +1132,50 @@ class SchwirlConfigPanel extends HTMLElement {
             (server, idx) => `
             <div class="preset-row">
               <div class="tile-head" style="margin-bottom: 8px;">
-                <strong style="font-size: 12.5px;">ICE Server #${idx + 1}</strong>
-                <button type="button" class="btn sm danger" data-ice-del="${idx}">Remove</button>
+                <strong style="font-size: 12.5px;">${escapeHtml(this._t("intercom.ice.row_heading", { index: idx + 1 }))}</strong>
+                <button type="button" class="btn sm danger" data-ice-del="${idx}">${escapeHtml(this._t("intercom.ice.btn_remove"))}</button>
               </div>
               <div class="row">
                 <div class="field" style="flex: 2; min-width: 240px;">
-                  <label>URLs (comma-separated: stun:, stuns:, turn:, turns:)</label>
+                  <label>${escapeHtml(this._t("intercom.ice.field.urls"))}</label>
                   <input data-ice-field="urls" data-ice-idx="${idx}" value="${escapeHtml(
                     (Array.isArray(server.urls) ? server.urls : []).join(", ")
                   )}" placeholder="stun:stun.example.com:3478, turns:turn.example.com:5349" />
                 </div>
                 <div class="field">
-                  <label>Username (optional)</label>
+                  <label>${escapeHtml(this._t("intercom.ice.field.username"))}</label>
                   <input data-ice-field="username" data-ice-idx="${idx}" value="${escapeHtml(
                     server.username || ""
-                  )}" placeholder="Optional TURN username" />
+                  )}" placeholder="${escapeHtml(this._t("intercom.ice.placeholder.username"))}" />
                 </div>
                 <div class="field">
-                  <label>Credential (optional)</label>
+                  <label>${escapeHtml(this._t("intercom.ice.field.credential"))}</label>
                   <input type="password" data-ice-field="credential" data-ice-idx="${idx}" value="${escapeHtml(
                     server.credential || ""
-                  )}" placeholder="Optional TURN password" autocomplete="new-password" />
+                  )}" placeholder="${escapeHtml(this._t("intercom.ice.placeholder.credential"))}" autocomplete="new-password" />
                 </div>
               </div>
             </div>
           `
           )
           .join("")
-      : `<p class="hint">No STUN/TURN servers configured — WebRTC intercom uses local LAN host candidates only.</p>`;
+      : `<p class="hint">${escapeHtml(this._t("intercom.ice.empty_hint"))}</p>`;
 
     return `
       <div class="grid-2">
         <div class="card">
           <div class="tile-head">
-            <h2>LAN Audio Intercom</h2>
-            <button class="btn sm" id="btn-sync-peers">Sync Peers from Profiles</button>
+            <h2>${escapeHtml(this._t("intercom.heading"))}</h2>
+            <button class="btn sm" id="btn-sync-peers">${escapeHtml(this._t("intercom.btn.sync_peers"))}</button>
           </div>
           <div class="row">
             <div class="field">
-              <label>Ring Timeout (s)</label>
+              <label>${escapeHtml(this._t("intercom.field.ring_timeout"))}</label>
               <input type="number" min="5" max="120" id="intercom-timeout" value="${intercom.ring_timeout_seconds ?? 20}" />
             </div>
             <div class="field">
-              <label>Global DND Entity</label>
-              <input list="dl-dnd" id="intercom-global-dnd" value="${escapeHtml(intercom.global_dnd_entity_id || "")}" placeholder="input_boolean.kiosk_dnd" />
+              <label>${escapeHtml(this._t("intercom.field.global_dnd"))}</label>
+              <input list="dl-dnd" id="intercom-global-dnd" value="${escapeHtml(intercom.global_dnd_entity_id || "")}" placeholder="${escapeHtml(this._t("intercom.placeholder.global_dnd"))}" />
             </div>
           </div>
           ${peers
@@ -1014,18 +1184,18 @@ class SchwirlConfigPanel extends HTMLElement {
               <div class="tile-item">
                 <div class="row">
                   <div class="field">
-                    <label>Peer device_id</label>
+                    <label>${escapeHtml(this._t("intercom.peer.device_id"))}</label>
                     <input data-peer-field="device_id" data-pidx="${idx}" value="${escapeHtml(peer.device_id)}" />
                   </div>
                   <div class="field">
-                    <label>Display Name</label>
+                    <label>${escapeHtml(this._t("intercom.peer.display_name"))}</label>
                     <input data-peer-field="display_name" data-pidx="${idx}" value="${escapeHtml(peer.display_name)}" />
                   </div>
                   <div class="field">
-                    <label>Allow Broadcast</label>
+                    <label>${escapeHtml(this._t("intercom.peer.allow_broadcast"))}</label>
                     <select data-peer-field="allow_broadcast" data-pidx="${idx}">
-                      <option value="true" ${peer.allow_broadcast !== false ? "selected" : ""}>Yes</option>
-                      <option value="false" ${peer.allow_broadcast === false ? "selected" : ""}>No (Private Room)</option>
+                      <option value="true" ${peer.allow_broadcast !== false ? "selected" : ""}>${escapeHtml(this._t("intercom.peer.allow_yes"))}</option>
+                      <option value="false" ${peer.allow_broadcast === false ? "selected" : ""}>${escapeHtml(this._t("intercom.peer.allow_no"))}</option>
                     </select>
                   </div>
                 </div>
@@ -1036,41 +1206,41 @@ class SchwirlConfigPanel extends HTMLElement {
         </div>
 
         <div class="card">
-          <h2>Doorbell Auto-Popup & Companion Alerts</h2>
+          <h2>${escapeHtml(this._t("intercom.doorbell.heading"))}</h2>
           <div class="field">
-            <label>Doorbell HA Event Name</label>
+            <label>${escapeHtml(this._t("intercom.doorbell.event_name"))}</label>
             <input id="doorbell-event" value="${escapeHtml(doorbell.event_name || "kiosk_doorbell_ring")}" />
           </div>
           <div class="field">
-            <label>Default Doorbell Camera Entity</label>
+            <label>${escapeHtml(this._t("intercom.doorbell.default_camera"))}</label>
             <input list="dl-camera" id="doorbell-camera" value="${escapeHtml(doorbell.default_camera_entity_id || "")}" placeholder="camera.front_door" />
           </div>
           <div class="field">
-            <label>Auto-Dismiss Timeout (seconds)</label>
+            <label>${escapeHtml(this._t("intercom.doorbell.auto_dismiss"))}</label>
             <input type="number" min="0" id="doorbell-dismiss" value="${doorbell.auto_dismiss_seconds ?? 60}" />
           </div>
           <div class="row" style="margin-top: 14px;">
-            <button class="btn primary" id="btn-test-doorbell">Test Doorbell Popup on Panels</button>
+            <button class="btn primary" id="btn-test-doorbell">${escapeHtml(this._t("intercom.doorbell.btn_test"))}</button>
           </div>
           <div class="sub-section" style="margin-top: 16px;">
-            <h3>Companion Background Alerts</h3>
+            <h3>${escapeHtml(this._t("intercom.alerts.heading"))}</h3>
             <p class="hint" style="margin: 0 0 10px;">
-              Fire a test <code>schwirl_alert</code> event via <code>schwirl.send_alert</code> to verify background notifications on Schwirl Companion devices.
+              ${this._t("intercom.alerts.hint_html")}
             </p>
-            <button type="button" class="btn" id="btn-test-alert">Send Test Companion Alert</button>
+            <button type="button" class="btn" id="btn-test-alert">${escapeHtml(this._t("intercom.alerts.btn_test"))}</button>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div class="tile-head">
-          <h2>Intercom & Remote ICE Servers (STUN/TURN) (${iceServers.length}/${MAX_ICE_SERVERS})</h2>
+          <h2>${escapeHtml(this._t("intercom.ice.heading", { count: iceServers.length, max: MAX_ICE_SERVERS }))}</h2>
           <button type="button" class="btn sm" id="btn-add-ice-server" ${
             iceServers.length >= MAX_ICE_SERVERS ? "disabled" : ""
-          }>+ Add ICE Server</button>
+          }>${escapeHtml(this._t("intercom.ice.btn_add"))}</button>
         </div>
         <p class="hint" style="margin: 0 0 12px;">
-          Configuring STUN/TURN servers enables Remote HTTPS intercom without VPN. Leave empty for strictly local LAN WebRTC.
+          ${escapeHtml(this._t("intercom.ice.hint"))}
         </p>
         ${iceServerRows}
       </div>
@@ -1089,28 +1259,28 @@ class SchwirlConfigPanel extends HTMLElement {
     const knownMaIds = new Set(maEntries.map((e) => e.entry_id));
     const maStatusBadge =
       maEntries.length === 1
-        ? `<span class="badge ok">1 instance auto-detected</span>`
+        ? `<span class="badge ok">${escapeHtml(this._t("theme.ma.status_one"))}</span>`
         : maEntries.length > 1
-          ? `<span class="badge warn">${maEntries.length} instances detected — select one</span>`
-          : `<span class="badge offline">No Music Assistant instance detected</span>`;
+          ? `<span class="badge warn">${escapeHtml(this._t("theme.ma.status_many", { count: maEntries.length }))}</span>`
+          : `<span class="badge offline">${escapeHtml(this._t("theme.ma.status_none"))}</span>`;
 
     return `
       <div class="card">
         <div class="tile-head">
-          <h2>Music Assistant (Global Settings)</h2>
+          <h2>${escapeHtml(this._t("theme.ma.heading"))}</h2>
           ${maStatusBadge}
         </div>
         <div style="margin-bottom: 14px;">
           <label class="toggle-row">
             <input type="checkbox" id="ma-enabled" ${ma.enabled !== false ? "checked" : ""} />
-            <span>Enable Music Assistant integration for Schwirl panels</span>
+            <span>${escapeHtml(this._t("theme.ma.enable"))}</span>
           </label>
         </div>
         <div class="row">
           <div class="field">
-            <label>Music Assistant Instance</label>
+            <label>${escapeHtml(this._t("theme.ma.field.instance"))}</label>
             <select id="ma-entry-select">
-              <option value="" ${!configuredMaId ? "selected" : ""}>Auto-detect (single instance)</option>
+              <option value="" ${!configuredMaId ? "selected" : ""}>${escapeHtml(this._t("theme.ma.option.auto"))}</option>
               ${maEntries
                 .map(
                   (entry) =>
@@ -1119,75 +1289,75 @@ class SchwirlConfigPanel extends HTMLElement {
                 .join("")}
               ${
                 configuredMaId && !knownMaIds.has(configuredMaId)
-                  ? `<option value="${escapeHtml(configuredMaId)}" selected>Custom (${escapeHtml(configuredMaId)})</option>`
+                  ? `<option value="${escapeHtml(configuredMaId)}" selected>${escapeHtml(this._t("theme.ma.option.custom", { id: configuredMaId }))}</option>`
                   : ""
               }
             </select>
           </div>
           <div class="field">
-            <label>Config Entry ID (override or blank for auto-detect)</label>
-            <input id="ma-entry-id" value="${escapeHtml(configuredMaId)}" placeholder="Leave empty for Auto-detect (single instance)" />
+            <label>${escapeHtml(this._t("theme.ma.field.entry_id"))}</label>
+            <input id="ma-entry-id" value="${escapeHtml(configuredMaId)}" placeholder="${escapeHtml(this._t("theme.ma.placeholder.entry_id"))}" />
           </div>
           <div class="field" style="max-width: 220px;">
-            <label>Default Enqueue Mode</label>
+            <label>${escapeHtml(this._t("theme.ma.field.default_enqueue"))}</label>
             <select id="ma-default-enqueue">
               ${MUSIC_ENQUEUE_MODES.map(
                 (mode) =>
-                  `<option value="${mode}" ${(ma.default_enqueue || "play") === mode ? "selected" : ""}>${mode.charAt(0).toUpperCase() + mode.slice(1)}</option>`
+                  `<option value="${mode}" ${(ma.default_enqueue || "play") === mode ? "selected" : ""}>${escapeHtml(this._t(`enqueue_mode.${mode}`))}</option>`
               ).join("")}
             </select>
           </div>
         </div>
         <p class="hint">
-          When left on <strong>Auto-detect (single instance)</strong> and exactly one Music Assistant integration entry is active in Home Assistant, Schwirl automatically injects its <code>config_entry_id</code> into <code>/api/schwirl/config</code> without modifying your saved config.
+          ${this._t("theme.ma.hint_html")}
         </p>
       </div>
 
       <div class="card">
-        <h2>Adaptive Day / Night Theme & Backlight</h2>
+        <h2>${escapeHtml(this._t("theme.heading"))}</h2>
         <div class="row">
           <div class="field">
-            <label>Theme Mode</label>
+            <label>${escapeHtml(this._t("theme.field.mode"))}</label>
             <select id="theme-mode">
-              <option value="adaptive" ${theme.mode === "adaptive" ? "selected" : ""}>Adaptive (HA Entity / Lux / Schedule)</option>
-              <option value="day" ${theme.mode === "day" ? "selected" : ""}>Always Day (Light)</option>
-              <option value="night" ${theme.mode === "night" ? "selected" : ""}>Always Night (Dark)</option>
+              <option value="adaptive" ${theme.mode === "adaptive" ? "selected" : ""}>${escapeHtml(this._t("theme.mode.adaptive"))}</option>
+              <option value="day" ${theme.mode === "day" ? "selected" : ""}>${escapeHtml(this._t("theme.mode.day"))}</option>
+              <option value="night" ${theme.mode === "night" ? "selected" : ""}>${escapeHtml(this._t("theme.mode.night"))}</option>
             </select>
           </div>
           <div class="field">
-            <label>Accent Seed Color (#RRGGBB)</label>
+            <label>${escapeHtml(this._t("theme.field.accent"))}</label>
             <input id="theme-accent" value="${escapeHtml(theme.accent_seed_hex || "#E9A94B")}" />
           </div>
         </div>
         <div class="row">
           <div class="field">
-            <label>Lux Sensor Entity (optional)</label>
+            <label>${escapeHtml(this._t("theme.field.lux_entity"))}</label>
             <input list="dl-sensor" id="theme-lux" value="${escapeHtml(theme.lux_sensor_entity_id || "")}" />
           </div>
           <div class="field">
-            <label>Recommended Theme Entity (optional)</label>
+            <label>${escapeHtml(this._t("theme.field.theme_entity"))}</label>
             <input list="dl-sensor" id="theme-entity" value="${escapeHtml(theme.theme_entity_id || "")}" />
           </div>
           <div class="field">
-            <label>Recommended Brightness Entity (optional)</label>
+            <label>${escapeHtml(this._t("theme.field.brightness_entity"))}</label>
             <input list="dl-sensor" id="theme-bright-entity" value="${escapeHtml(theme.brightness_entity_id || "")}" />
           </div>
         </div>
         <div class="row">
           <div class="field">
-            <label>Day Start Hour (0–23)</label>
+            <label>${escapeHtml(this._t("theme.field.day_start_hour"))}</label>
             <input type="number" min="0" max="23" id="theme-day-hour" value="${theme.day_start_hour ?? 7}" />
           </div>
           <div class="field">
-            <label>Night Start Hour (0–23)</label>
+            <label>${escapeHtml(this._t("theme.field.night_start_hour"))}</label>
             <input type="number" min="0" max="23" id="theme-night-hour" value="${theme.night_start_hour ?? 21}" />
           </div>
           <div class="field">
-            <label>Day Brightness (%)</label>
+            <label>${escapeHtml(this._t("theme.field.day_brightness"))}</label>
             <input type="number" min="5" max="100" id="theme-day-bright" value="${theme.day_brightness_percent ?? 85}" />
           </div>
           <div class="field">
-            <label>Night Brightness (%)</label>
+            <label>${escapeHtml(this._t("theme.field.night_brightness"))}</label>
             <input type="number" min="5" max="100" id="theme-night-bright" value="${theme.night_brightness_percent ?? 15}" />
           </div>
         </div>
@@ -1199,10 +1369,10 @@ class SchwirlConfigPanel extends HTMLElement {
     return `
       <div class="card">
         <div class="tile-head">
-          <h2>Canonical Schwirl JSON</h2>
+          <h2>${escapeHtml(this._t("raw.heading"))}</h2>
           <div class="row">
-            <button class="btn sm" id="btn-format-json">Format & Validate</button>
-            <button class="btn sm danger" id="btn-reset-defaults">Reset Defaults</button>
+            <button class="btn sm" id="btn-format-json">${escapeHtml(this._t("raw.btn.format_validate"))}</button>
+            <button class="btn sm danger" id="btn-reset-defaults">${escapeHtml(this._t("raw.btn.reset_defaults"))}</button>
           </div>
         </div>
         <textarea class="json-editor" id="raw-json-area">${escapeHtml(this._rawJsonDraft)}</textarea>
@@ -1213,6 +1383,12 @@ class SchwirlConfigPanel extends HTMLElement {
   _bindEvents() {
     const r = this.shadowRoot;
     if (!r) return;
+
+    r.querySelectorAll("[data-lang-pref]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        this._setLanguagePreference(btn.dataset.langPref);
+      })
+    );
 
     r.querySelectorAll("[data-tab]").forEach((btn) =>
       btn.addEventListener("click", () => {
@@ -1232,10 +1408,11 @@ class SchwirlConfigPanel extends HTMLElement {
       this._markDirty();
     });
     r.getElementById("btn-add-profile")?.addEventListener("click", () => {
+      const lang = this._lang();
       const idx = (this._config.profiles || []).length + 1;
       this._config.profiles.push({
         device_id: `panel-${idx}`,
-        display_name: `Room Panel ${idx}`,
+        display_name: this._t("profiles.new_name", { index: idx }),
         form_factor: "medium",
         idle_timeout_seconds: 90,
         idle_strategy: "backlight_zero",
@@ -1244,10 +1421,10 @@ class SchwirlConfigPanel extends HTMLElement {
         pages: [
           {
             id: "main",
-            title: "Main",
+            title: this._t("profiles.new_page_title"),
             icon: "home",
             max_columns: 3,
-            tiles: [createDefaultTile("weather_clock", 1)],
+            tiles: [createDefaultTile("weather_clock", 1, lang)],
           },
         ],
       });
@@ -1299,13 +1476,14 @@ class SchwirlConfigPanel extends HTMLElement {
     r.getElementById("btn-add-page")?.addEventListener("click", () => {
       const profile = this._selectedProfile();
       if (!profile) return;
+      const lang = this._lang();
       const n = profile.pages.length + 1;
       profile.pages.push({
         id: `page_${n}`,
-        title: `Page ${n}`,
+        title: this._t("pages.new_page_title", { index: n }),
         icon: "dashboard",
         max_columns: profile.form_factor === "compact" ? 2 : 4,
-        tiles: [createDefaultTile("light", n)],
+        tiles: [createDefaultTile("light", n, lang)],
       });
       this._selectedPageIdx = profile.pages.length - 1;
       this._markDirty();
@@ -1321,7 +1499,7 @@ class SchwirlConfigPanel extends HTMLElement {
       const page = this._selectedPage();
       const type = r.getElementById("select-new-tile-type")?.value || "light";
       if (!page) return;
-      page.tiles.push(createDefaultTile(type, page.tiles.length + 1));
+      page.tiles.push(createDefaultTile(type, page.tiles.length + 1, this._lang()));
       this._markDirty();
     });
     r.querySelectorAll("[data-tile-del]").forEach((b) =>
@@ -1413,7 +1591,9 @@ class SchwirlConfigPanel extends HTMLElement {
         tile.quick_presets = Array.isArray(tile.quick_presets) ? tile.quick_presets : [];
         if (tile.quick_presets.length >= MAX_QUICK_PRESETS) return;
         tile.quick_presets.push({
-          label: `Preset ${tile.quick_presets.length + 1}`,
+          label: this._t("tile.media.preset_default_label", {
+            index: tile.quick_presets.length + 1,
+          }),
           media_id: "",
           media_type: "playlist",
           enqueue: "play",
@@ -1582,9 +1762,12 @@ class SchwirlConfigPanel extends HTMLElement {
       try {
         this._config = JSON.parse(this._rawJsonDraft);
         this._markDirty();
-        this._showToast("JSON parsed & validated.");
+        this._showToast(this._t("toast.json_parsed"));
       } catch (err) {
-        this._showToast(`JSON syntax error: ${err.message}`, true);
+        this._showToast(
+          this._t("toast.json_syntax_error", { error: err.message }),
+          true
+        );
       }
     });
     r.getElementById("btn-reset-defaults")?.addEventListener("click", () => this._resetDefaults());

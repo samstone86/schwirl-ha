@@ -6,7 +6,8 @@ import re
 
 DOMAIN = "schwirl"
 NAME = "Schwirl"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
+INTEGRATION_VERSION = VERSION
 
 STORAGE_KEY = f"{DOMAIN}.config"
 STORAGE_VERSION = 1

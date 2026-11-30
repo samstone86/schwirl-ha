@@ -2,6 +2,8 @@
  * Shared DOM, HTML-escaping, and Home Assistant entity lookup helpers for the Schwirl editor.
  */
 
+import { t } from "./i18n.js";
+
 export function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -60,6 +62,17 @@ export const TILE_TYPE_DOMAINS = {
   intercom_shortcut: [],
 };
 
+export const TILE_TYPES = [
+  "light",
+  "climate",
+  "switch",
+  "scene",
+  "media",
+  "camera",
+  "weather_clock",
+  "intercom_shortcut",
+];
+
 export const TILE_TYPE_LABELS = {
   light: "Light",
   climate: "Climate / Thermostat",
@@ -71,14 +84,35 @@ export const TILE_TYPE_LABELS = {
   intercom_shortcut: "Intercom Shortcut",
 };
 
-export function createDefaultTile(type, index) {
+/**
+ * Return localized label for a Schwirl tile type.
+ * @param {string} type
+ * @param {"en"|"de"} [lang]
+ * @returns {string}
+ */
+export function getTileTypeLabel(type, lang = "en") {
+  const key = `tile_type.${type}`;
+  const translated = t(key, lang);
+  return translated === key ? (TILE_TYPE_LABELS[type] || type) : translated;
+}
+
+/**
+ * Return ordered `[type, localizedLabel]` pairs for all supported Schwirl tile types.
+ * @param {"en"|"de"} [lang]
+ * @returns {Array<[string, string]>}
+ */
+export function getTileTypeEntries(lang = "en") {
+  return TILE_TYPES.map((type) => [type, getTileTypeLabel(type, lang)]);
+}
+
+export function createDefaultTile(type, index, lang = "en") {
   const suffix = `${Date.now().toString(36).slice(-4)}_${index}`;
   switch (type) {
     case "light":
       return {
         type: "light",
         id: `light_${suffix}`,
-        label: "New Light",
+        label: t("tile_default.light", lang),
         entity_id: "light.living_room",
         icon: "lightbulb",
         column_span: 1,
@@ -89,7 +123,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "climate",
         id: `climate_${suffix}`,
-        label: "Thermostat",
+        label: t("tile_default.climate", lang),
         entity_id: "climate.living_room",
         icon: "thermostat",
         column_span: 2,
@@ -101,7 +135,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "switch",
         id: `switch_${suffix}`,
-        label: "Outlet",
+        label: t("tile_default.switch", lang),
         entity_id: "switch.outlet",
         icon: "power",
         column_span: 1,
@@ -110,7 +144,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "scene",
         id: `scene_${suffix}`,
-        label: "Evening Scene",
+        label: t("tile_default.scene", lang),
         entity_id: "scene.evening",
         icon: "auto_awesome",
         column_span: 1,
@@ -119,7 +153,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "media",
         id: `media_${suffix}`,
-        label: "Speaker",
+        label: t("tile_default.media", lang),
         entity_id: "media_player.living_room",
         icon: "music_note",
         column_span: 2,
@@ -131,7 +165,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "camera",
         id: `camera_${suffix}`,
-        label: "Front Door",
+        label: t("tile_default.camera", lang),
         entity_id: "camera.front_door",
         stream_type: "hls",
         snapshot_interval_seconds: 10,
@@ -142,7 +176,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "weather_clock",
         id: `clock_${suffix}`,
-        label: "Schwirl",
+        label: t("tile_default.weather_clock", lang),
         weather_entity_id: null,
         indoor_temp_entity_id: null,
         use_24h_clock: true,
@@ -153,7 +187,7 @@ export function createDefaultTile(type, index) {
       return {
         type: "intercom_shortcut",
         id: `intercom_${suffix}`,
-        label: "Broadcast All",
+        label: t("tile_default.intercom_shortcut", lang),
         action: "broadcast",
         target_device_id: null,
         icon: "campaign",

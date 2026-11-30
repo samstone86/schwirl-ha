@@ -63,13 +63,11 @@ send_alert:
       default: alert
       selector:
         select:
+          translation_key: alert_category
           options:
-            - label: Alert
-              value: alert
-            - label: Doorbell
-              value: doorbell
-            - label: Intercom
-              value: intercom
+            - alert
+            - doorbell
+            - intercom
     camera_entity_id:
       name: Camera entity
       description: Optional camera entity to open when tapping the alert.
@@ -89,8 +87,7 @@ send_alert:
       default: high
       selector:
         select:
+          translation_key: alert_priority
           options:
-            - label: High
-              value: high
-            - label: Normal
-              value: normal
+            - high
+            - normal

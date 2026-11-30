@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import re
 import sys
 import types
 import unittest
@@ -26,6 +27,7 @@ def _install_ha_stubs() -> None:
     ha_event = types.ModuleType("homeassistant.helpers.event")
     ha_components = types.ModuleType("homeassistant.components")
     ha_http = types.ModuleType("homeassistant.components.http")
+    ha_ws = types.ModuleType("homeassistant.components.websocket_api")
     aiohttp_mod = types.ModuleType("aiohttp")
     web_mod = types.ModuleType("aiohttp.web")
 
@@ -83,11 +85,22 @@ def _install_ha_stubs() -> None:
             call = types.SimpleNamespace(domain=domain, service=service, data=data)
             await handler(call)
 
+    class FakeStates:
+        def __init__(self) -> None:
+            self._entity_ids: list[str] = []
+
+        def set_entity_ids(self, entity_ids: list[str]) -> None:
+            self._entity_ids = list(entity_ids)
+
+        def async_all(self) -> list:
+            return [types.SimpleNamespace(entity_id=eid) for eid in self._entity_ids]
+
     class FakeHass:
         def __init__(self) -> None:
             self.bus = FakeBus()
             self.config_entries = FakeConfigEntries()
             self.services = FakeServices()
+            self.states = FakeStates()
             self.data: dict = {}
             self._saved_stores: dict[str, object] = {}
             self._scheduled_callbacks: list[tuple[int, object]] = []
@@ -140,6 +153,12 @@ def _install_ha_stubs() -> None:
     ha_storage.Store = FakeStore
     ha_event.async_call_later = fake_async_call_later
     ha_http.HomeAssistantView = FakeHomeAssistantView
+    ha_ws.ActiveConnection = object
+    ha_ws.async_register_command = lambda hass, cmd: None
+    ha_ws.websocket_command = lambda schema: (lambda fn: fn)
+    ha_ws.require_admin = lambda fn: fn
+    ha_ws.async_response = lambda fn: fn
+    ha_components.websocket_api = ha_ws
     web_mod.Response = FakeResponse
     web_mod.Request = types.SimpleNamespace
     aiohttp_mod.web = web_mod
@@ -151,6 +170,7 @@ def _install_ha_stubs() -> None:
     sys.modules["homeassistant.helpers.event"] = ha_event
     sys.modules["homeassistant.components"] = ha_components
     sys.modules["homeassistant.components.http"] = ha_http
+    sys.modules["homeassistant.components.websocket_api"] = ha_ws
     sys.modules["aiohttp"] = aiohttp_mod
     sys.modules["aiohttp.web"] = web_mod
 
@@ -253,7 +273,15 @@ def _load_pkg_stub() -> None:
 
 _load_pkg_stub()
 
-from custom_components.schwirl import const, http_api, presence, services, storage, validator  # noqa: E402
+from custom_components.schwirl import (  # noqa: E402
+    const,
+    http_api,
+    presence,
+    services,
+    storage,
+    validator,
+    websocket_api,
+)
 from homeassistant.core import HomeAssistant  # noqa: E402
 import voluptuous as vol  # noqa: E402
 
@@ -783,6 +811,158 @@ class TestSchwirlPresence(unittest.TestCase):
         tracker.stop()
 
 
+class _FakeWsConnection:
+    def __init__(self) -> None:
+        self.results: list[tuple[int, dict]] = []
+        self.errors: list[tuple[int, str, str]] = []
+
+    def send_result(self, msg_id: int, result: dict) -> None:
+        self.results.append((msg_id, result))
+
+    def send_error(self, msg_id: int, code: str, message: str) -> None:
+        self.errors.append((msg_id, code, message))
+
+
+def _flatten_json_key_paths(obj: dict, prefix: str = "") -> set[str]:
+    paths: set[str] = set()
+    for key, val in obj.items():
+        full = f"{prefix}.{key}" if prefix else key
+        if isinstance(val, dict):
+            paths.update(_flatten_json_key_paths(val, full))
+        else:
+            paths.add(full)
+    return paths
+
+
+def _extract_frontend_i18n_translations(i18n_path: Path) -> dict[str, dict[str, str]]:
+    text = i18n_path.read_text(encoding="utf-8")
+    match = re.search(
+        r"export\s+const\s+TRANSLATIONS\s*=\s*(\{.*?\});",
+        text,
+        flags=re.DOTALL,
+    )
+    if not match:
+        raise AssertionError("Could not locate `export const TRANSLATIONS = {...};` in frontend/i18n.js")
+    return json.loads(match.group(1))
+
+
+class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
+    def test_structured_error_items_and_warning_items(self) -> None:
+        bad = storage.build_default_config()
+        bad["schema_version"] = 99
+        bad["theme"]["accent_seed_hex"] = "not-a-color"
+        bad["profiles"][0]["pages"][0]["tiles"][1]["entity_id"] = "INVALID_ENTITY"
+        bad["intercom"]["ice_servers"] = [{"urls": ["https://bad.example.com"]}]
+        bad["profiles"].append(dict(bad["profiles"][0]))
+
+        # Trigger compact tile warning and missing entity warning
+        compact = bad["profiles"][2]
+        for i in range(4):
+            compact["pages"][0]["tiles"].append(
+                {
+                    "type": "light",
+                    "id": f"extra_light_{i}",
+                    "label": f"Extra {i}",
+                    "entity_id": f"light.extra_{i}",
+                    "column_span": 1,
+                }
+            )
+
+        report = validator.validate_config(bad, known_entity_ids={"light.hallway"})
+        report_dict = report.as_dict()
+
+        self.assertFalse(report.is_valid)
+        self.assertEqual(len(report.errors), len(report.error_items))
+        self.assertEqual(len(report.warnings), len(report.warning_items))
+        self.assertEqual(report.error_items, report_dict["error_items"])
+        self.assertEqual(report.warning_items, report_dict["warning_items"])
+
+        for item in report.error_items:
+            self.assertEqual({"code", "path", "params", "message"}, set(item.keys()))
+            self.assertIn(item["code"], validator.VALIDATION_ERROR_CODES)
+            self.assertIsInstance(item["params"], dict)
+            self.assertIn(item["message"], report.errors)
+
+        for item in report.warning_items:
+            self.assertEqual({"code", "path", "params", "message"}, set(item.keys()))
+            self.assertIn(item["code"], validator.VALIDATION_WARNING_CODES)
+            self.assertIsInstance(item["params"], dict)
+            self.assertIn(item["message"], report.warnings)
+
+        error_codes = {item["code"] for item in report.error_items}
+        self.assertTrue(
+            {
+                "unsupported_schema_version",
+                "invalid_hex_color",
+                "required_entity_id",
+                "invalid_ice_url",
+                "duplicate_value",
+            }.issubset(error_codes)
+        )
+        warning_codes = {item["code"] for item in report.warning_items}
+        self.assertEqual({"compact_tiles_exceeded", "entity_not_found"}, warning_codes)
+
+    def test_websocket_config_get_and_validate_return_version_and_structured_items(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            hass.states.set_entity_ids([])
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {
+                "entry_1": {
+                    "store": store,
+                    "presence": tracker,
+                }
+            }
+
+            conn = _FakeWsConnection()
+            websocket_api.ws_config_get(hass, conn, {"id": 1, "type": "schwirl/config/get"})
+            self.assertEqual([], conn.errors)
+            self.assertEqual(1, len(conn.results))
+            _, res = conn.results[0]
+            self.assertEqual("0.4.0", res["integration_version"])
+            self.assertEqual(const.INTEGRATION_VERSION, res["integration_version"])
+            self.assertIn("error_items", res["validation"])
+            self.assertIn("warning_items", res["validation"])
+            self.assertTrue(
+                any(w["code"] == "entity_not_found" for w in res["validation"]["warning_items"])
+            )
+
+            # Live validate returns structured error_items
+            invalid_cfg = store.config
+            invalid_cfg["schema_version"] = 42
+            websocket_api.ws_config_validate(
+                hass,
+                conn,
+                {"id": 2, "type": "schwirl/config/validate", "config": invalid_cfg},
+            )
+            _, val_res = conn.results[1]
+            self.assertFalse(val_res["is_valid"])
+            self.assertTrue(
+                any(e["code"] == "unsupported_schema_version" for e in val_res["error_items"])
+            )
+
+            # Save failure also returns structured error_items
+            await websocket_api.ws_config_save(
+                hass,
+                conn,
+                {"id": 3, "type": "schwirl/config/save", "config": invalid_cfg},
+            )
+            _, save_res = conn.results[2]
+            self.assertFalse(save_res["saved"])
+            self.assertTrue(
+                any(
+                    e["code"] == "unsupported_schema_version"
+                    for e in save_res["validation"]["error_items"]
+                )
+            )
+            tracker.stop()
+
+        asyncio.run(_run())
+
+
 class TestMarketplaceManifestAndFrontend(unittest.TestCase):
     def test_manifest_follows_hassfest_and_marketplace_rules(self) -> None:
         manifest_path = REPO_ROOT / "custom_components" / "schwirl" / "manifest.json"
@@ -794,7 +974,8 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertEqual("Schwirl", manifest["name"])
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(const.VERSION, manifest["version"])
-        self.assertEqual("0.3.0", manifest["version"])
+        self.assertEqual(const.INTEGRATION_VERSION, manifest["version"])
+        self.assertEqual("0.4.0", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
 
@@ -802,23 +983,103 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
             REPO_ROOT / "custom_components" / "schwirl" / "services.yaml"
         ).read_text(encoding="utf-8")
         self.assertIn("send_alert:", services_yaml)
+        self.assertIn("translation_key: alert_category", services_yaml)
+        self.assertIn("translation_key: alert_priority", services_yaml)
 
         hacs = json.loads((REPO_ROOT / "hacs.json").read_text(encoding="utf-8"))
         self.assertEqual("Schwirl", hacs["name"])
 
+    def test_backend_translations_have_complete_key_parity(self) -> None:
+        comp_dir = REPO_ROOT / "custom_components" / "schwirl"
+        strings = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8"))
+        en = json.loads((comp_dir / "translations" / "en.json").read_text(encoding="utf-8"))
+        de = json.loads((comp_dir / "translations" / "de.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(strings, en, "strings.json and translations/en.json must stay identical")
+
+        en_paths = _flatten_json_key_paths(en)
+        de_paths = _flatten_json_key_paths(de)
+        self.assertEqual(
+            en_paths,
+            de_paths,
+            f"Translation key mismatch: missing in de={en_paths - de_paths}, extra in de={de_paths - en_paths}",
+        )
+
+        # Ensure all required HA sections and services are localized
+        for service_name in ("reload_config", "ring_doorbell", "broadcast", "send_alert"):
+            self.assertIn(service_name, en["services"])
+            self.assertIn(service_name, de["services"])
+        self.assertIn("alert_category", en["selector"])
+        self.assertIn("alert_priority", en["selector"])
+        self.assertIn("panel_online", en["entity"]["binary_sensor"])
+
+    def test_frontend_i18n_en_de_key_and_validation_code_parity(self) -> None:
+        frontend_dir = REPO_ROOT / "custom_components" / "schwirl" / "frontend"
+        i18n_path = frontend_dir / "i18n.js"
+        self.assertTrue(i18n_path.exists())
+
+        translations = _extract_frontend_i18n_translations(i18n_path)
+        self.assertEqual({"en", "de"}, set(translations.keys()))
+
+        en_dict = translations["en"]
+        de_dict = translations["de"]
+        en_keys = set(en_dict.keys())
+        de_keys = set(de_dict.keys())
+        self.assertEqual(
+            en_keys,
+            de_keys,
+            f"Frontend i18n key mismatch: missing in de={en_keys - de_keys}, extra in de={de_keys - en_keys}",
+        )
+
+        placeholder_re = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+        for key in sorted(en_keys):
+            self.assertTrue(
+                isinstance(en_dict[key], str) and en_dict[key].strip(),
+                f"Empty EN translation for key '{key}'",
+            )
+            self.assertTrue(
+                isinstance(de_dict[key], str) and de_dict[key].strip(),
+                f"Empty DE translation for key '{key}'",
+            )
+            self.assertEqual(
+                set(placeholder_re.findall(en_dict[key])),
+                set(placeholder_re.findall(de_dict[key])),
+                f"Placeholder mismatch between EN and DE for key '{key}'",
+            )
+
+        # Every backend validation code must have a localized template in both EN and DE
+        for code in sorted(validator.VALIDATION_CODES):
+            v_key = f"validation.{code}"
+            self.assertIn(v_key, en_keys, f"Missing EN validation key '{v_key}'")
+            self.assertIn(v_key, de_keys, f"Missing DE validation key '{v_key}'")
+
+        # Every static _t("...") / t("...") call in frontend JS must resolve to a defined key
+        panel_js = (frontend_dir / "schwirl-panel.js").read_text(encoding="utf-8")
+        helpers_js = (frontend_dir / "entity-helpers.js").read_text(encoding="utf-8")
+        static_key_re = re.compile(r'(?:this\._t|\bt)\(\s*"([a-z0-9_.]+)"')
+        for fname, src in (("schwirl-panel.js", panel_js), ("entity-helpers.js", helpers_js)):
+            for used_key in sorted(set(static_key_re.findall(src))):
+                self.assertIn(used_key, en_keys, f"Undefined i18n key '{used_key}' referenced in {fname}")
+
     def test_frontend_assets_exist_and_define_custom_element(self) -> None:
-        panel_js = (
-            REPO_ROOT / "custom_components" / "schwirl" / "frontend" / "schwirl-panel.js"
-        ).read_text(encoding="utf-8")
+        frontend_dir = REPO_ROOT / "custom_components" / "schwirl" / "frontend"
+        panel_js = (frontend_dir / "schwirl-panel.js").read_text(encoding="utf-8")
+        i18n_js = (frontend_dir / "i18n.js").read_text(encoding="utf-8")
+
         self.assertIn('customElements.define("schwirl-config-panel"', panel_js)
+        self.assertIn('from "./i18n.js"', panel_js)
         self.assertIn("schwirl/config/save", panel_js)
         self.assertIn("/api/schwirl/config", panel_js)
+        self.assertIn("integration_version", panel_js)
+        self.assertIn("plugin-version-badge", panel_js)
+        self.assertIn("formatValidationItem", panel_js)
         self.assertIn("music_assistant_entries", panel_js)
         self.assertIn("group_members", panel_js)
         self.assertIn("quick_presets", panel_js)
         self.assertIn("ice_servers", panel_js)
         self.assertIn("send_alert", panel_js)
-        self.assertIn("Send Test Companion Alert", panel_js)
+        self.assertIn("schwirl_panel_language", i18n_js)
+        self.assertIn("Send Test Companion Alert", i18n_js)
 
 
 if __name__ == "__main__":

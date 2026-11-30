@@ -18,9 +18,115 @@
     "step": {
       "init": {
         "title": "Schwirl Options",
+        "description": "Adjust sidebar configurator visibility and the offline watchdog timeout for your wall panels.",
         "data": {
           "show_sidebar_panel": "Show Schwirl configurator in sidebar (admin only)",
           "offline_timeout_seconds": "Panel offline watchdog timeout (seconds)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "panel_online": {
+        "name": "Online",
+        "state_attributes": {
+          "device_id": {
+            "name": "Device ID"
+          },
+          "last_seen": {
+            "name": "Last seen"
+          },
+          "app_version": {
+            "name": "App version"
+          },
+          "form_factor": {
+            "name": "Form factor"
+          },
+          "is_device_owner": {
+            "name": "Device Owner (Kiosk)"
+          }
+        }
+      }
+    }
+  },
+  "selector": {
+    "alert_category": {
+      "options": {
+        "alert": "Alert",
+        "doorbell": "Doorbell",
+        "intercom": "Intercom"
+      }
+    },
+    "alert_priority": {
+      "options": {
+        "high": "High",
+        "normal": "Normal"
+      }
+    }
+  },
+  "services": {
+    "reload_config": {
+      "name": "Reload panel configuration",
+      "description": "Push an immediate configuration reload event to all Schwirl wall panels or one specific panel.",
+      "fields": {
+        "device_id": {
+          "name": "Panel device_id",
+          "description": "Optional specific panel device_id (leave empty to reload all panels)."
+        }
+      }
+    },
+    "ring_doorbell": {
+      "name": "Trigger doorbell camera popup",
+      "description": "Wake connected Schwirl panels and open the fullscreen doorbell camera modal.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Camera entity",
+          "description": "Optional camera entity to stream (defaults to doorbell.default_camera_entity_id)."
+        }
+      }
+    },
+    "broadcast": {
+      "name": "Send intercom broadcast signal",
+      "description": "Fire a one-way intercom broadcast notification event to Schwirl panels.",
+      "fields": {
+        "target_device_id": {
+          "name": "Target panel",
+          "description": "Target device_id or \"all\" to announce across every allowed panel."
+        },
+        "from_display_name": {
+          "name": "Sender name",
+          "description": "Label displayed on receiving Schwirl panels."
+        }
+      }
+    },
+    "send_alert": {
+      "name": "Send Companion alert",
+      "description": "Fire a schwirl_alert event to deliver a background notification to Schwirl Companion devices and wall panels.",
+      "fields": {
+        "title": {
+          "name": "Alert title",
+          "description": "Notification headline displayed on receiving devices."
+        },
+        "message": {
+          "name": "Alert message",
+          "description": "Required non-empty notification body text."
+        },
+        "category": {
+          "name": "Category",
+          "description": "Alert category determining notification channel and action behavior."
+        },
+        "camera_entity_id": {
+          "name": "Camera entity",
+          "description": "Optional camera entity to open when tapping the alert."
+        },
+        "target_device_id": {
+          "name": "Target device",
+          "description": "Target Schwirl device_id or \"all\" to notify every connected device."
+        },
+        "priority": {
+          "name": "Priority",
+          "description": "Notification urgency level (high wakes screens and uses heads-up alerts)."
         }
       }
     }

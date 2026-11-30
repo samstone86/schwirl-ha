@@ -13,6 +13,7 @@ from .const import (
     DOMAIN,
     EVENT_CONFIG_UPDATED,
     EVENT_DOORBELL_RING,
+    INTEGRATION_VERSION,
     presence_entity_id_for_device,
 )
 from .http_api import get_active_music_assistant_entries
@@ -66,6 +67,7 @@ def ws_config_get(
     connection.send_result(
         msg["id"],
         {
+            "integration_version": INTEGRATION_VERSION,
             "config": config,
             "etag": store.etag,
             "api_config_path": API_CONFIG_PATH,
