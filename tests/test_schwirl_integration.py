@@ -62,10 +62,32 @@ def _install_ha_stubs() -> None:
                 return [e for lst in self._entries_by_domain.values() for e in lst]
             return list(self._entries_by_domain.get(domain, []))
 
+    class FakeServices:
+        def __init__(self) -> None:
+            self._handlers: dict[tuple[str, str], tuple[object, object | None]] = {}
+
+        def has_service(self, domain: str, service: str) -> bool:
+            return (domain, service) in self._handlers
+
+        def async_register(self, domain: str, service: str, handler, schema=None) -> None:
+            self._handlers[(domain, service)] = (handler, schema)
+
+        def async_remove(self, domain: str, service: str) -> None:
+            self._handlers.pop((domain, service), None)
+
+        async def async_call(self, domain: str, service: str, service_data: dict | None = None) -> None:
+            handler, schema = self._handlers[(domain, service)]
+            data = dict(service_data or {})
+            if callable(schema):
+                data = schema(data)
+            call = types.SimpleNamespace(domain=domain, service=service, data=data)
+            await handler(call)
+
     class FakeHass:
         def __init__(self) -> None:
             self.bus = FakeBus()
             self.config_entries = FakeConfigEntries()
+            self.services = FakeServices()
             self.data: dict = {}
             self._saved_stores: dict[str, object] = {}
             self._scheduled_callbacks: list[tuple[int, object]] = []
@@ -110,6 +132,7 @@ def _install_ha_stubs() -> None:
             self.headers = headers or {}
 
     ha_core.HomeAssistant = FakeHass
+    ha_core.ServiceCall = types.SimpleNamespace
     ha_core.Event = types.SimpleNamespace
     ha_core.CALLBACK_TYPE = object
     ha_core.callback = lambda fn: fn
@@ -131,6 +154,87 @@ def _install_ha_stubs() -> None:
     sys.modules["aiohttp"] = aiohttp_mod
     sys.modules["aiohttp.web"] = web_mod
 
+    if "voluptuous" not in sys.modules:
+        vol_mod = types.ModuleType("voluptuous")
+        _UNDEFINED = object()
+
+        class Invalid(Exception):
+            pass
+
+        class _Marker:
+            def __init__(self, key: str, default=_UNDEFINED, required: bool = False) -> None:
+                self.schema = key
+                self.default = default
+                self.required = required
+
+        def _optional(key: str, default=_UNDEFINED):
+            return _Marker(key, default=default, required=False)
+
+        def _required(key: str, default=_UNDEFINED):
+            return _Marker(key, default=default, required=True)
+
+        def _all(*validators):
+            def _validate(val):
+                cur = val
+                for fn in validators:
+                    if fn is str:
+                        if not isinstance(cur, str):
+                            raise Invalid("Expected string")
+                    else:
+                        cur = fn(cur)
+                return cur
+
+            return _validate
+
+        def _in(options):
+            allowed = set(options)
+
+            def _validate(val):
+                if val not in allowed:
+                    raise Invalid(f"Value '{val}' not in {sorted(allowed)}")
+                return val
+
+            return _validate
+
+        class _Schema:
+            def __init__(self, spec: dict) -> None:
+                self._spec = spec
+
+            def __call__(self, data: dict) -> dict:
+                if not isinstance(data, dict):
+                    raise Invalid("Expected dictionary")
+                out: dict = {}
+                allowed_keys: set[str] = set()
+                for marker, validator_fn in self._spec.items():
+                    key = marker.schema if isinstance(marker, _Marker) else marker
+                    allowed_keys.add(key)
+                    if key in data:
+                        val = data[key]
+                        if validator_fn is str:
+                            if not isinstance(val, str):
+                                raise Invalid(f"Field '{key}' must be str")
+                            out[key] = val
+                        elif callable(validator_fn):
+                            out[key] = validator_fn(val)
+                        else:
+                            out[key] = val
+                    elif isinstance(marker, _Marker) and marker.default is not _UNDEFINED:
+                        out[key] = marker.default
+                    elif isinstance(marker, _Marker) and marker.required:
+                        raise Invalid(f"Missing required field '{key}'")
+                extra = set(data.keys()) - allowed_keys
+                if extra:
+                    raise Invalid(f"Extra keys not allowed: {sorted(extra)}")
+                return out
+
+        vol_mod.Invalid = Invalid
+        vol_mod.Optional = _optional
+        vol_mod.Required = _required
+        vol_mod.All = _all
+        vol_mod.In = _in
+        vol_mod.Schema = _Schema
+        sys.modules["voluptuous"] = vol_mod
+
 
 _install_ha_stubs()
 
@@ -149,8 +253,9 @@ def _load_pkg_stub() -> None:
 
 _load_pkg_stub()
 
-from custom_components.schwirl import const, http_api, presence, storage, validator  # noqa: E402
+from custom_components.schwirl import const, http_api, presence, services, storage, validator  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
+import voluptuous as vol  # noqa: E402
 
 
 class TestSchwirlValidator(unittest.TestCase):
@@ -310,6 +415,78 @@ class TestSchwirlValidator(unittest.TestCase):
         self.assertFalse(overflow_report.is_valid)
         self.assertTrue(any("quick_presets cannot exceed 12" in e for e in overflow_report.errors))
 
+    def test_valid_intercom_ice_servers(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["intercom"]["ice_servers"] = [
+            {"urls": ["stun:stun.example.com:3478", "STUNS:stun2.example.com:5349"]},
+            {
+                "urls": ["turn:turn.example.com:3478?transport=udp", "turns:turn.example.com:5349"],
+                "username": "schwirl-user",
+                "credential": "secret-pass",
+            },
+            {
+                "urls": ["stun:stun3.example.com"],
+                "username": None,
+                "credential": None,
+            },
+        ]
+        report = validator.validate_config(cfg)
+        self.assertTrue(report.is_valid, f"Unexpected errors: {report.errors}")
+
+        # Omitting ice_servers entirely remains valid
+        cfg["intercom"].pop("ice_servers")
+        report_omitted = validator.validate_config(cfg)
+        self.assertTrue(report_omitted.is_valid, f"Unexpected errors: {report_omitted.errors}")
+
+    def test_rejects_invalid_intercom_ice_servers(self) -> None:
+        # Invalid scheme, empty host, whitespace in host, empty urls, non-string credentials
+        cfg = storage.build_default_config()
+        cfg["intercom"]["ice_servers"] = [
+            {"urls": []},
+            {
+                "urls": [
+                    "https://not-ice.example.com",
+                    "stun:",
+                    "stun:   ",
+                    "turn:host with space:3478",
+                    123,
+                ],
+                "username": 42,
+                "credential": ["bad"],
+            },
+            "not-an-object",
+        ]
+        report = validator.validate_config(cfg)
+        self.assertFalse(report.is_valid)
+        self.assertTrue(any("ice_servers[0].urls" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].urls[0]" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].urls[1]" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].urls[2]" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].urls[3]" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].urls[4]" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].username" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[1].credential" in e for e in report.errors))
+        self.assertTrue(any("ice_servers[2]" in e for e in report.errors))
+
+        # Non-list ice_servers
+        non_list_cfg = storage.build_default_config()
+        non_list_cfg["intercom"]["ice_servers"] = "stun:bad.example.com"
+        non_list_report = validator.validate_config(non_list_cfg)
+        self.assertFalse(non_list_report.is_valid)
+        self.assertTrue(any("intercom.ice_servers must be a list" in e for e in non_list_report.errors))
+
+        # > 8 ICE servers must be rejected
+        overflow_cfg = storage.build_default_config()
+        overflow_cfg["intercom"]["ice_servers"] = [
+            {"urls": [f"stun:stun{i}.example.com:3478"]}
+            for i in range(const.MAX_INTERCOM_ICE_SERVERS + 1)
+        ]
+        overflow_report = validator.validate_config(overflow_cfg)
+        self.assertFalse(overflow_report.is_valid)
+        self.assertTrue(
+            any(f"at most {const.MAX_INTERCOM_ICE_SERVERS}" in e for e in overflow_report.errors)
+        )
+
 
 class TestSchwirlStorageAndHttp(unittest.TestCase):
     def test_storage_bootstrap_save_and_http_etag_304(self) -> None:
@@ -465,6 +642,110 @@ class TestSchwirlStorageAndHttp(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_resolve_served_config_preserves_and_normalizes_ice_servers(self) -> None:
+        hass = HomeAssistant()
+        cfg = storage.build_default_config()
+        cfg["intercom"]["ice_servers"] = [
+            {
+                "urls": ["  stun:stun.example.com:3478  "],
+                "username": "   ",
+                "credential": "",
+            },
+            {
+                "urls": ["turns:turn.example.com:5349"],
+                "username": "turnuser",
+                "credential": "turnsecret",
+            },
+        ]
+        resolved = http_api.resolve_served_config(cfg, hass)
+        served_servers = resolved["intercom"]["ice_servers"]
+        self.assertEqual(2, len(served_servers))
+        self.assertEqual(["stun:stun.example.com:3478"], served_servers[0]["urls"])
+        self.assertIsNone(served_servers[0]["username"])
+        self.assertIsNone(served_servers[0]["credential"])
+        self.assertEqual(["turns:turn.example.com:5349"], served_servers[1]["urls"])
+        self.assertEqual("turnuser", served_servers[1]["username"])
+        self.assertEqual("turnsecret", served_servers[1]["credential"])
+        # Input config must not be mutated
+        self.assertEqual("   ", cfg["intercom"]["ice_servers"][0]["username"])
+        self.assertEqual("", cfg["intercom"]["ice_servers"][0]["credential"])
+
+
+class TestSchwirlServices(unittest.TestCase):
+    def test_send_alert_service_registration_event_firing_and_validation(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            services.async_register_services(hass)
+            self.assertTrue(hass.services.has_service(const.DOMAIN, services.SERVICE_SEND_ALERT))
+
+            # Call with only required message -> defaults applied
+            await hass.services.async_call(
+                const.DOMAIN,
+                services.SERVICE_SEND_ALERT,
+                {"message": "  Back door opened  "},
+            )
+            self.assertEqual(1, len(hass.bus.fired))
+            event_type, payload = hass.bus.fired[0]
+            self.assertEqual(const.EVENT_ALERT, event_type)
+            self.assertEqual("Schwirl Alert", payload["title"])
+            self.assertEqual("Back door opened", payload["message"])
+            self.assertEqual("alert", payload["category"])
+            self.assertEqual("all", payload["target_device_id"])
+            self.assertEqual("high", payload["priority"])
+            self.assertNotIn("camera_entity_id", payload)
+            self.assertIsInstance(payload["timestamp_epoch_ms"], int)
+            self.assertGreater(payload["timestamp_epoch_ms"], 0)
+
+            # Call with all optional fields specified
+            await hass.services.async_call(
+                const.DOMAIN,
+                services.SERVICE_SEND_ALERT,
+                {
+                    "title": "Front Door",
+                    "message": "Motion detected",
+                    "category": "doorbell",
+                    "camera_entity_id": "camera.front_door",
+                    "target_device_id": "pixel-companion",
+                    "priority": "normal",
+                },
+            )
+            self.assertEqual(2, len(hass.bus.fired))
+            event_type_2, payload_2 = hass.bus.fired[1]
+            self.assertEqual(const.EVENT_ALERT, event_type_2)
+            self.assertEqual("Front Door", payload_2["title"])
+            self.assertEqual("Motion detected", payload_2["message"])
+            self.assertEqual("doorbell", payload_2["category"])
+            self.assertEqual("camera.front_door", payload_2["camera_entity_id"])
+            self.assertEqual("pixel-companion", payload_2["target_device_id"])
+            self.assertEqual("normal", payload_2["priority"])
+            self.assertIsInstance(payload_2["timestamp_epoch_ms"], int)
+
+            # Invalid payloads must raise vol.Invalid and not fire events
+            with self.assertRaises(vol.Invalid):
+                await hass.services.async_call(
+                    const.DOMAIN, services.SERVICE_SEND_ALERT, {"message": "   "}
+                )
+            with self.assertRaises(vol.Invalid):
+                await hass.services.async_call(
+                    const.DOMAIN,
+                    services.SERVICE_SEND_ALERT,
+                    {"message": "Hi", "category": "unknown"},
+                )
+            with self.assertRaises(vol.Invalid):
+                await hass.services.async_call(
+                    const.DOMAIN,
+                    services.SERVICE_SEND_ALERT,
+                    {"message": "Hi", "priority": "critical"},
+                )
+            self.assertEqual(2, len(hass.bus.fired))
+
+            # Clean unregistration removes send_alert along with other services
+            services.async_unregister_services(hass)
+            self.assertFalse(hass.services.has_service(const.DOMAIN, services.SERVICE_SEND_ALERT))
+            self.assertFalse(hass.services.has_service(const.DOMAIN, services.SERVICE_RELOAD_CONFIG))
+
+        asyncio.run(_run())
+
 
 class TestSchwirlPresence(unittest.TestCase):
     def test_heartbeat_sets_online_and_watchdog_marks_offline(self) -> None:
@@ -512,9 +793,15 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertEqual("schwirl", manifest["domain"])
         self.assertEqual("Schwirl", manifest["name"])
         self.assertTrue(manifest["config_flow"])
-        self.assertIn("version", manifest)
+        self.assertEqual(const.VERSION, manifest["version"])
+        self.assertEqual("0.3.0", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
+
+        services_yaml = (
+            REPO_ROOT / "custom_components" / "schwirl" / "services.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("send_alert:", services_yaml)
 
         hacs = json.loads((REPO_ROOT / "hacs.json").read_text(encoding="utf-8"))
         self.assertEqual("Schwirl", hacs["name"])
@@ -529,6 +816,9 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertIn("music_assistant_entries", panel_js)
         self.assertIn("group_members", panel_js)
         self.assertIn("quick_presets", panel_js)
+        self.assertIn("ice_servers", panel_js)
+        self.assertIn("send_alert", panel_js)
+        self.assertIn("Send Test Companion Alert", panel_js)
 
 
 if __name__ == "__main__":

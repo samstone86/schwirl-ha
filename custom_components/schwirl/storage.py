@@ -47,6 +47,7 @@ def build_default_config() -> dict[str, Any]:
             "ring_timeout_seconds": 20,
             "global_dnd_entity_id": None,
             "broadcast_chime_enabled": True,
+            "ice_servers": [],
             "peers": [
                 {
                     "device_id": "hallway-main",

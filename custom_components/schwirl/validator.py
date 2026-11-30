@@ -8,11 +8,13 @@ from typing import Any
 from .const import (
     ENTITY_ID_REGEX,
     HEX_COLOR_REGEX,
+    MAX_INTERCOM_ICE_SERVERS,
     MAX_MEDIA_QUICK_PRESETS,
     MAX_RECOMMENDED_COMPACT_TILES,
     MAX_RECOMMENDED_EXPANDED_TILES,
     SCHEMA_VERSION,
     VALID_FORM_FACTORS,
+    VALID_ICE_URL_PREFIXES,
     VALID_IDLE_STRATEGIES,
     VALID_INTERCOM_ACTIONS,
     VALID_MUSIC_ENQUEUE_MODES,
@@ -43,6 +45,19 @@ class ValidationReport:
 def is_valid_entity_id(entity_id: Any) -> bool:
     """Return True when value matches Home Assistant's `domain.object_id` pattern."""
     return isinstance(entity_id, str) and bool(ENTITY_ID_REGEX.match(entity_id.strip()))
+
+
+def is_valid_ice_server_url(raw_url: Any) -> bool:
+    """Return True when value starts with stun/stuns/turn/turns and has a valid host remainder."""
+    if not isinstance(raw_url, str):
+        return False
+    trimmed = raw_url.strip()
+    lower = trimmed.lower()
+    matched_prefix = next((p for p in VALID_ICE_URL_PREFIXES if lower.startswith(p)), None)
+    if matched_prefix is None:
+        return False
+    remainder = trimmed[len(matched_prefix) :].strip()
+    return bool(remainder) and not any(ch.isspace() for ch in remainder)
 
 
 def validate_config(
@@ -209,29 +224,72 @@ def _validate_intercom(
     peers = intercom.get("peers", [])
     if not isinstance(peers, list):
         errors.append("intercom.peers must be a list.")
+    else:
+        seen_peer_ids: set[str] = set()
+        for idx, peer in enumerate(peers):
+            prefix = f"intercom.peers[{idx}]"
+            if not isinstance(peer, dict):
+                errors.append(f"{prefix} must be an object.")
+                continue
+            dev_id = peer.get("device_id")
+            if not isinstance(dev_id, str) or not dev_id.strip():
+                errors.append(f"{prefix}.device_id must be a non-empty string.")
+            elif dev_id in seen_peer_ids:
+                errors.append(f"{prefix}.device_id '{dev_id}' is duplicated.")
+            else:
+                seen_peer_ids.add(dev_id)
+
+            display_name = peer.get("display_name")
+            if not isinstance(display_name, str) or not display_name.strip():
+                errors.append(f"{prefix}.display_name must be a non-empty string.")
+
+            _check_optional_entity(
+                peer.get("dnd_entity_id"), f"{prefix}.dnd_entity_id", errors, referenced
+            )
+
+    _validate_intercom_ice_servers(intercom.get("ice_servers"), errors)
+
+
+def _validate_intercom_ice_servers(
+    ice_servers: Any,
+    errors: list[str],
+) -> None:
+    if ice_servers is None:
+        return
+    if not isinstance(ice_servers, list):
+        errors.append("intercom.ice_servers must be a list.")
         return
 
-    seen_peer_ids: set[str] = set()
-    for idx, peer in enumerate(peers):
-        prefix = f"intercom.peers[{idx}]"
-        if not isinstance(peer, dict):
+    if len(ice_servers) > MAX_INTERCOM_ICE_SERVERS:
+        errors.append(
+            f"intercom.ice_servers must contain at most {MAX_INTERCOM_ICE_SERVERS} entries "
+            f"(got {len(ice_servers)})."
+        )
+
+    for idx, server in enumerate(ice_servers):
+        prefix = f"intercom.ice_servers[{idx}]"
+        if not isinstance(server, dict):
             errors.append(f"{prefix} must be an object.")
             continue
-        dev_id = peer.get("device_id")
-        if not isinstance(dev_id, str) or not dev_id.strip():
-            errors.append(f"{prefix}.device_id must be a non-empty string.")
-        elif dev_id in seen_peer_ids:
-            errors.append(f"{prefix}.device_id '{dev_id}' is duplicated.")
+
+        urls = server.get("urls")
+        if not isinstance(urls, list) or len(urls) == 0:
+            errors.append(f"{prefix}.urls must be a non-empty list.")
         else:
-            seen_peer_ids.add(dev_id)
+            for url_idx, url in enumerate(urls):
+                if not is_valid_ice_server_url(url):
+                    errors.append(
+                        f"{prefix}.urls[{url_idx}] '{url}' must start with "
+                        f"stun:, stuns:, turn:, or turns: followed by a valid host."
+                    )
 
-        display_name = peer.get("display_name")
-        if not isinstance(display_name, str) or not display_name.strip():
-            errors.append(f"{prefix}.display_name must be a non-empty string.")
+        username = server.get("username")
+        if username is not None and not isinstance(username, str):
+            errors.append(f"{prefix}.username must be a string or null.")
 
-        _check_optional_entity(
-            peer.get("dnd_entity_id"), f"{prefix}.dnd_entity_id", errors, referenced
-        )
+        credential = server.get("credential")
+        if credential is not None and not isinstance(credential, str):
+            errors.append(f"{prefix}.credential must be a string or null.")
 
 
 def _validate_doorbell(

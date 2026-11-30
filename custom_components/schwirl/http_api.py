@@ -115,10 +115,26 @@ def resolve_served_config(
         if isinstance(section, dict):
             _normalize_optional_strings(section)
     intercom = resolved.get("intercom")
-    if isinstance(intercom, dict) and isinstance(intercom.get("peers"), list):
-        for peer in intercom["peers"]:
-            if isinstance(peer, dict):
-                _normalize_optional_strings(peer)
+    if isinstance(intercom, dict):
+        if isinstance(intercom.get("peers"), list):
+            for peer in intercom["peers"]:
+                if isinstance(peer, dict):
+                    _normalize_optional_strings(peer)
+        if isinstance(intercom.get("ice_servers"), list):
+            for server in intercom["ice_servers"]:
+                if isinstance(server, dict):
+                    urls = server.get("urls")
+                    if isinstance(urls, list):
+                        server["urls"] = [
+                            u.strip() if isinstance(u, str) else u for u in urls
+                        ]
+                    for cred_key in ("username", "credential"):
+                        if (
+                            cred_key in server
+                            and isinstance(server[cred_key], str)
+                            and not server[cred_key].strip()
+                        ):
+                            server[cred_key] = None
 
     profiles = resolved.get("profiles")
     profiles_by_id: dict[str, dict[str, Any]] = {}

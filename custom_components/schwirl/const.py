@@ -6,7 +6,7 @@ import re
 
 DOMAIN = "schwirl"
 NAME = "Schwirl"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 STORAGE_KEY = f"{DOMAIN}.config"
 STORAGE_VERSION = 1
@@ -23,6 +23,7 @@ EVENT_CONFIG_UPDATED = "schwirl_config_updated"
 EVENT_PANEL_HEARTBEAT = "schwirl_panel_heartbeat"
 EVENT_INTERCOM_SIGNAL = "kiosk_intercom_signal"
 EVENT_DOORBELL_RING = "kiosk_doorbell_ring"
+EVENT_ALERT = "schwirl_alert"
 
 # Options Flow keys
 CONF_SHOW_SIDEBAR_PANEL = "show_sidebar_panel"
@@ -43,6 +44,10 @@ VALID_FORM_FACTORS = frozenset({"compact", "medium", "expanded"})
 VALID_IDLE_STRATEGIES = frozenset({"screen_off", "backlight_zero"})
 VALID_STREAM_TYPES = frozenset({"hls", "rtsp", "mjpeg"})
 VALID_INTERCOM_ACTIONS = frozenset({"call", "broadcast", "toggle_dnd"})
+VALID_ICE_URL_PREFIXES = ("stun:", "stuns:", "turn:", "turns:")
+MAX_INTERCOM_ICE_SERVERS = 8
+VALID_ALERT_CATEGORIES = frozenset({"doorbell", "intercom", "alert"})
+VALID_ALERT_PRIORITIES = frozenset({"normal", "high"})
 VALID_MUSIC_MEDIA_TYPES = frozenset({"track", "album", "artist", "playlist", "radio", "podcast"})
 VALID_MUSIC_ENQUEUE_MODES = frozenset({"play", "next", "add", "replace"})
 MAX_MEDIA_QUICK_PRESETS = 12

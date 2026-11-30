@@ -37,3 +37,60 @@ broadcast:
       default: Home Assistant
       selector:
         text:
+
+send_alert:
+  name: Send Companion alert
+  description: Fire a schwirl_alert event to deliver a background notification to Schwirl Companion devices and wall panels.
+  fields:
+    title:
+      name: Alert title
+      description: Notification headline displayed on receiving devices.
+      default: Schwirl Alert
+      example: Front Door Motion
+      selector:
+        text:
+    message:
+      name: Alert message
+      description: Required non-empty notification body text.
+      required: true
+      example: Someone is at the front door.
+      selector:
+        text:
+          multiline: true
+    category:
+      name: Category
+      description: Alert category determining notification channel and action behavior.
+      default: alert
+      selector:
+        select:
+          options:
+            - label: Alert
+              value: alert
+            - label: Doorbell
+              value: doorbell
+            - label: Intercom
+              value: intercom
+    camera_entity_id:
+      name: Camera entity
+      description: Optional camera entity to open when tapping the alert.
+      example: camera.front_door
+      selector:
+        entity:
+          domain: camera
+    target_device_id:
+      name: Target device
+      description: Target Schwirl device_id or "all" to notify every connected device.
+      default: all
+      selector:
+        text:
+    priority:
+      name: Priority
+      description: Notification urgency level (high wakes screens and uses heads-up alerts).
+      default: high
+      selector:
+        select:
+          options:
+            - label: High
+              value: high
+            - label: Normal
+              value: normal

@@ -14,6 +14,7 @@ const TABS = [
 ];
 
 const MAX_QUICK_PRESETS = 12;
+const MAX_ICE_SERVERS = 8;
 const MUSIC_MEDIA_TYPES = ["radio", "playlist", "album", "artist", "track", "podcast"];
 const MUSIC_ENQUEUE_MODES = ["play", "next", "add", "replace"];
 
@@ -169,6 +170,21 @@ class SchwirlConfigPanel extends HTMLElement {
     }
   }
 
+  async _testCompanionAlert() {
+    if (!this._hass) return;
+    try {
+      await this._hass.callService("schwirl", "send_alert", {
+        title: "Schwirl Test Alert",
+        message: "Background notifications are working!",
+        category: "alert",
+        priority: "high",
+      });
+      this._showToast("Test Companion alert sent via schwirl.send_alert.");
+    } catch (err) {
+      this._showToast(`Test Companion alert failed: ${err?.message || err}`, true);
+    }
+  }
+
   async _resetDefaults() {
     if (!this._hass) return;
     if (!window.confirm("Reset Schwirl configuration to built-in starter defaults?")) return;
@@ -242,19 +258,31 @@ class SchwirlConfigPanel extends HTMLElement {
     return this._config.music_assistant;
   }
 
+  _ensureIntercomConfig() {
+    if (!this._config.intercom || typeof this._config.intercom !== "object") {
+      this._config.intercom = {
+        enabled: true,
+        signal_event_name: "kiosk_intercom_signal",
+        ring_timeout_seconds: 20,
+        global_dnd_entity_id: null,
+        broadcast_chime_enabled: true,
+        ice_servers: [],
+        peers: [],
+      };
+    }
+    if (!Array.isArray(this._config.intercom.ice_servers)) {
+      this._config.intercom.ice_servers = [];
+    }
+    return this._config.intercom;
+  }
+
   _syncPeersFromProfiles() {
     if (!this._config) return;
     const existingById = new Map(
       (this._config.intercom?.peers || []).map((p) => [p.device_id, p])
     );
-    this._config.intercom = this._config.intercom || {
-      enabled: true,
-      signal_event_name: "kiosk_intercom_signal",
-      ring_timeout_seconds: 20,
-      broadcast_chime_enabled: true,
-      peers: [],
-    };
-    this._config.intercom.peers = (this._config.profiles || []).map((prof) => {
+    const intercom = this._ensureIntercomConfig();
+    intercom.peers = (this._config.profiles || []).map((prof) => {
       const prev = existingById.get(prof.device_id);
       return {
         device_id: prof.device_id,
@@ -918,9 +946,50 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _renderIntercomTab() {
-    const intercom = this._config.intercom || { enabled: true, ring_timeout_seconds: 20, peers: [] };
+    const intercom = this._config.intercom || {
+      enabled: true,
+      ring_timeout_seconds: 20,
+      ice_servers: [],
+      peers: [],
+    };
     const doorbell = this._config.doorbell || { event_name: "kiosk_doorbell_ring", auto_dismiss_seconds: 60 };
     const peers = intercom.peers || [];
+    const iceServers = Array.isArray(intercom.ice_servers) ? intercom.ice_servers : [];
+
+    const iceServerRows = iceServers.length
+      ? iceServers
+          .map(
+            (server, idx) => `
+            <div class="preset-row">
+              <div class="tile-head" style="margin-bottom: 8px;">
+                <strong style="font-size: 12.5px;">ICE Server #${idx + 1}</strong>
+                <button type="button" class="btn sm danger" data-ice-del="${idx}">Remove</button>
+              </div>
+              <div class="row">
+                <div class="field" style="flex: 2; min-width: 240px;">
+                  <label>URLs (comma-separated: stun:, stuns:, turn:, turns:)</label>
+                  <input data-ice-field="urls" data-ice-idx="${idx}" value="${escapeHtml(
+                    (Array.isArray(server.urls) ? server.urls : []).join(", ")
+                  )}" placeholder="stun:stun.example.com:3478, turns:turn.example.com:5349" />
+                </div>
+                <div class="field">
+                  <label>Username (optional)</label>
+                  <input data-ice-field="username" data-ice-idx="${idx}" value="${escapeHtml(
+                    server.username || ""
+                  )}" placeholder="Optional TURN username" />
+                </div>
+                <div class="field">
+                  <label>Credential (optional)</label>
+                  <input type="password" data-ice-field="credential" data-ice-idx="${idx}" value="${escapeHtml(
+                    server.credential || ""
+                  )}" placeholder="Optional TURN password" autocomplete="new-password" />
+                </div>
+              </div>
+            </div>
+          `
+          )
+          .join("")
+      : `<p class="hint">No STUN/TURN servers configured — WebRTC intercom uses local LAN host candidates only.</p>`;
 
     return `
       <div class="grid-2">
@@ -967,7 +1036,7 @@ class SchwirlConfigPanel extends HTMLElement {
         </div>
 
         <div class="card">
-          <h2>Doorbell Auto-Popup</h2>
+          <h2>Doorbell Auto-Popup & Companion Alerts</h2>
           <div class="field">
             <label>Doorbell HA Event Name</label>
             <input id="doorbell-event" value="${escapeHtml(doorbell.event_name || "kiosk_doorbell_ring")}" />
@@ -983,7 +1052,27 @@ class SchwirlConfigPanel extends HTMLElement {
           <div class="row" style="margin-top: 14px;">
             <button class="btn primary" id="btn-test-doorbell">Test Doorbell Popup on Panels</button>
           </div>
+          <div class="sub-section" style="margin-top: 16px;">
+            <h3>Companion Background Alerts</h3>
+            <p class="hint" style="margin: 0 0 10px;">
+              Fire a test <code>schwirl_alert</code> event via <code>schwirl.send_alert</code> to verify background notifications on Schwirl Companion devices.
+            </p>
+            <button type="button" class="btn" id="btn-test-alert">Send Test Companion Alert</button>
+          </div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="tile-head">
+          <h2>Intercom & Remote ICE Servers (STUN/TURN) (${iceServers.length}/${MAX_ICE_SERVERS})</h2>
+          <button type="button" class="btn sm" id="btn-add-ice-server" ${
+            iceServers.length >= MAX_ICE_SERVERS ? "disabled" : ""
+          }>+ Add ICE Server</button>
+        </div>
+        <p class="hint" style="margin: 0 0 12px;">
+          Configuring STUN/TURN servers enables Remote HTTPS intercom without VPN. Leave empty for strictly local LAN WebRTC.
+        </p>
+        ${iceServerRows}
       </div>
     `;
   }
@@ -1375,18 +1464,57 @@ class SchwirlConfigPanel extends HTMLElement {
     // Intercom & Doorbell events
     r.getElementById("btn-sync-peers")?.addEventListener("click", () => this._syncPeersFromProfiles());
     r.getElementById("intercom-timeout")?.addEventListener("change", (e) => {
-      this._config.intercom.ring_timeout_seconds = Number(e.target.value);
+      const intercom = this._ensureIntercomConfig();
+      intercom.ring_timeout_seconds = Number(e.target.value);
       this._markDirty();
     });
     r.getElementById("intercom-global-dnd")?.addEventListener("change", (e) => {
-      this._config.intercom.global_dnd_entity_id = e.target.value.trim() || null;
+      const intercom = this._ensureIntercomConfig();
+      intercom.global_dnd_entity_id = e.target.value.trim() || null;
       this._markDirty();
     });
     r.querySelectorAll("[data-peer-field]").forEach((el) =>
       el.addEventListener("change", () => {
-        const peer = this._config.intercom.peers[Number(el.dataset.pidx)];
+        const intercom = this._ensureIntercomConfig();
+        const peer = intercom.peers[Number(el.dataset.pidx)];
         const f = el.dataset.peerField;
         peer[f] = f === "allow_broadcast" ? el.value === "true" : el.value.trim();
+        this._markDirty();
+      })
+    );
+    r.getElementById("btn-add-ice-server")?.addEventListener("click", () => {
+      const intercom = this._ensureIntercomConfig();
+      if (intercom.ice_servers.length >= MAX_ICE_SERVERS) return;
+      intercom.ice_servers.push({
+        urls: [""],
+        username: null,
+        credential: null,
+      });
+      this._markDirty();
+    });
+    r.querySelectorAll("[data-ice-del]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const intercom = this._ensureIntercomConfig();
+        intercom.ice_servers.splice(Number(btn.dataset.iceDel), 1);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-ice-field]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const intercom = this._ensureIntercomConfig();
+        const server = intercom.ice_servers[Number(el.dataset.iceIdx)];
+        if (!server) return;
+        const f = el.dataset.iceField;
+        if (f === "urls") {
+          server.urls = el.value
+            .split(",")
+            .map((u) => u.trim())
+            .filter(Boolean);
+        } else if (f === "username") {
+          server.username = el.value.trim() || null;
+        } else if (f === "credential") {
+          server.credential = el.value.trim() ? el.value : null;
+        }
         this._markDirty();
       })
     );
@@ -1403,6 +1531,7 @@ class SchwirlConfigPanel extends HTMLElement {
       this._markDirty();
     });
     r.getElementById("btn-test-doorbell")?.addEventListener("click", () => this._testDoorbell());
+    r.getElementById("btn-test-alert")?.addEventListener("click", () => this._testCompanionAlert());
 
     // Music Assistant Global Settings events
     r.getElementById("ma-enabled")?.addEventListener("change", (e) => {

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+### Added
+- Strict schema validation (`validator.py`) and served-config normalization (`http_api.py`) for optional `intercom.ice_servers` (up to 8 STUN/STUNS/TURN/TURNS entries with optional `username`/`credential`, stripping blank credentials to `null`) to enable Remote HTTPS WebRTC intercom without VPN
+- New `schwirl.send_alert` Home Assistant service (`services.py`, `services.yaml`) firing `schwirl_alert` events with `title`, `message`, `category` (`doorbell`/`intercom`/`alert`), optional `camera_entity_id`, `target_device_id`, `priority` (`normal`/`high`), and `timestamp_epoch_ms` for background Schwirl Companion alerts
+- Sidebar admin panel (`schwirl-panel.js`) editor for **Intercom & Remote ICE Servers (STUN/TURN)** and a **Send Test Companion Alert** action button with toast status feedback
+- Unit tests covering valid/invalid `intercom.ice_servers`, `resolve_served_config` ICE server normalization, and `schwirl.send_alert` service registration, validation, and event firing
+
 ## [0.2.1] - 2026-11-30
 
 ### Fixed

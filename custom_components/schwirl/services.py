@@ -11,15 +11,27 @@ from homeassistant.core import HomeAssistant, ServiceCall
 
 from .const import (
     DOMAIN,
+    EVENT_ALERT,
     EVENT_CONFIG_UPDATED,
     EVENT_DOORBELL_RING,
     EVENT_INTERCOM_SIGNAL,
+    VALID_ALERT_CATEGORIES,
+    VALID_ALERT_PRIORITIES,
 )
 from .storage import SchwirlConfigStore
 
 SERVICE_RELOAD_CONFIG = "reload_config"
 SERVICE_RING_DOORBELL = "ring_doorbell"
 SERVICE_BROADCAST = "broadcast"
+SERVICE_SEND_ALERT = "send_alert"
+
+
+def _non_empty_str(value: Any) -> str:
+    """Validate that a service string field is non-empty after stripping whitespace."""
+    if not isinstance(value, str) or not value.strip():
+        raise vol.Invalid("Value must be a non-empty string.")
+    return value.strip()
+
 
 SCHEMA_RELOAD_CONFIG = vol.Schema({vol.Optional("device_id"): str})
 SCHEMA_RING_DOORBELL = vol.Schema({vol.Optional("camera_entity_id"): str})
@@ -29,13 +41,20 @@ SCHEMA_BROADCAST = vol.Schema(
         vol.Optional("from_display_name", default="Home Assistant"): str,
     }
 )
+SCHEMA_SEND_ALERT = vol.Schema(
+    {
+        vol.Optional("title", default="Schwirl Alert"): str,
+        vol.Required("message"): vol.All(str, _non_empty_str),
+        vol.Optional("category", default="alert"): vol.In(sorted(VALID_ALERT_CATEGORIES)),
+        vol.Optional("camera_entity_id"): str,
+        vol.Optional("target_device_id", default="all"): str,
+        vol.Optional("priority", default="high"): vol.In(sorted(VALID_ALERT_PRIORITIES)),
+    }
+)
 
 
 def async_register_services(hass: HomeAssistant) -> None:
     """Register Schwirl domain services once."""
-    if hass.services.has_service(DOMAIN, SERVICE_RELOAD_CONFIG):
-        return
-
     async def _handle_reload_config(call: ServiceCall) -> None:
         entries = hass.data.get(DOMAIN, {})
         etag = None
@@ -74,19 +93,68 @@ def async_register_services(hass: HomeAssistant) -> None:
             },
         )
 
-    hass.services.async_register(
-        DOMAIN, SERVICE_RELOAD_CONFIG, _handle_reload_config, schema=SCHEMA_RELOAD_CONFIG
+    async def _handle_send_alert(call: ServiceCall) -> None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        message = _non_empty_str(call.data.get("message"))
+
+        raw_title = call.data.get("title")
+        title = (
+            raw_title.strip()
+            if isinstance(raw_title, str) and raw_title.strip()
+            else "Schwirl Alert"
+        )
+
+        category = call.data.get("category", "alert")
+        if category not in VALID_ALERT_CATEGORIES:
+            raise vol.Invalid(
+                f"category must be one of {sorted(VALID_ALERT_CATEGORIES)}, got '{category}'."
+            )
+
+        priority = call.data.get("priority", "high")
+        if priority not in VALID_ALERT_PRIORITIES:
+            raise vol.Invalid(
+                f"priority must be one of {sorted(VALID_ALERT_PRIORITIES)}, got '{priority}'."
+            )
+
+        raw_target = call.data.get("target_device_id")
+        target_device_id = (
+            raw_target.strip()
+            if isinstance(raw_target, str) and raw_target.strip()
+            else "all"
+        )
+
+        payload: dict[str, Any] = {
+            "title": title,
+            "message": message,
+            "category": category,
+            "target_device_id": target_device_id,
+            "priority": priority,
+            "timestamp_epoch_ms": now_ms,
+        }
+        raw_camera = call.data.get("camera_entity_id")
+        if isinstance(raw_camera, str) and raw_camera.strip():
+            payload["camera_entity_id"] = raw_camera.strip()
+
+        hass.bus.async_fire(EVENT_ALERT, payload)
+
+    registrations = (
+        (SERVICE_RELOAD_CONFIG, _handle_reload_config, SCHEMA_RELOAD_CONFIG),
+        (SERVICE_RING_DOORBELL, _handle_ring_doorbell, SCHEMA_RING_DOORBELL),
+        (SERVICE_BROADCAST, _handle_broadcast, SCHEMA_BROADCAST),
+        (SERVICE_SEND_ALERT, _handle_send_alert, SCHEMA_SEND_ALERT),
     )
-    hass.services.async_register(
-        DOMAIN, SERVICE_RING_DOORBELL, _handle_ring_doorbell, schema=SCHEMA_RING_DOORBELL
-    )
-    hass.services.async_register(
-        DOMAIN, SERVICE_BROADCAST, _handle_broadcast, schema=SCHEMA_BROADCAST
-    )
+    for service_name, handler, schema in registrations:
+        if not hass.services.has_service(DOMAIN, service_name):
+            hass.services.async_register(DOMAIN, service_name, handler, schema=schema)
 
 
 def async_unregister_services(hass: HomeAssistant) -> None:
     """Remove Schwirl services when the last config entry unloads."""
-    for service in (SERVICE_RELOAD_CONFIG, SERVICE_RING_DOORBELL, SERVICE_BROADCAST):
+    for service in (
+        SERVICE_RELOAD_CONFIG,
+        SERVICE_RING_DOORBELL,
+        SERVICE_BROADCAST,
+        SERVICE_SEND_ALERT,
+    ):
         if hass.services.has_service(DOMAIN, service):
             hass.services.async_remove(DOMAIN, service)
