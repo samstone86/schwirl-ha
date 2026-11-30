@@ -38,18 +38,108 @@ def get_active_music_assistant_entries(hass: HomeAssistant | None) -> list[dict[
     return active
 
 
+OPTIONAL_NULLABLE_STRING_KEYS = frozenset(
+    {
+        "theme_entity_id",
+        "brightness_entity_id",
+        "lux_sensor_entity_id",
+        "global_dnd_entity_id",
+        "dnd_entity_id",
+        "default_camera_entity_id",
+        "weather_entity_id",
+        "indoor_temp_entity_id",
+        "target_device_id",
+        "icon",
+        "live_stream_url",
+        "mjpeg_fallback_url",
+        "accent_seed_hex",
+    }
+)
+
+
+def _normalize_optional_strings(obj: dict[str, Any]) -> None:
+    """Convert blank optional string fields to None for strict Android deserialization."""
+    for key in OPTIONAL_NULLABLE_STRING_KEYS:
+        if key in obj and isinstance(obj[key], str) and not obj[key].strip():
+            obj[key] = None
+
+
+def _normalize_profile_for_android(profile: dict[str, Any]) -> None:
+    """Normalize a DeviceProfile dict in-place to match Schwirl Android ConfigModels.kt."""
+    _normalize_optional_strings(profile)
+    pages = profile.get("pages")
+    if not isinstance(pages, list):
+        return
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        max_cols = page.get("max_columns", 3)
+        max_allowed_span = min(2, max_cols) if isinstance(max_cols, int) and max_cols >= 1 else 2
+        tiles = page.get("tiles")
+        if not isinstance(tiles, list):
+            continue
+        for tile in tiles:
+            if not isinstance(tile, dict):
+                continue
+            _normalize_optional_strings(tile)
+            raw_span = tile.pop("span", None)
+            if "column_span" not in tile and isinstance(raw_span, int) and not isinstance(raw_span, bool):
+                tile["column_span"] = max(1, min(max_allowed_span, raw_span))
+            elif isinstance(tile.get("column_span"), int) and not isinstance(tile.get("column_span"), bool):
+                tile["column_span"] = max(1, min(max_allowed_span, tile["column_span"]))
+
+            if tile.get("type") == "light":
+                raw_brightness = tile.pop("supports_brightness", None)
+                if "supports_dimming" not in tile and isinstance(raw_brightness, bool):
+                    tile["supports_dimming"] = raw_brightness
+
+
 def resolve_served_config(
     config: dict[str, Any],
     hass: HomeAssistant | None,
 ) -> dict[str, Any]:
-    """Return a served copy of config with zero-config Music Assistant entry auto-injection.
+    """Return a served copy of config normalized for Schwirl Android panels.
 
-    Never mutates the input dictionary. Auto-injects `config_entry_id` only when:
-    - `music_assistant.enabled` is True (or `music_assistant` is omitted),
-    - `music_assistant.config_entry_id` is None or blank, and
-    - exactly 1 active `music_assistant` config entry exists in Home Assistant.
+    Never mutates the input dictionary. Performs:
+    - Android schema normalization (`span` -> `column_span`, `supports_brightness` ->
+      `supports_dimming`, blank optional entity/string fields -> `None`).
+    - Resolves string `default_profile` (`device_id`) into the matching `DeviceProfile`
+      object expected by Schwirl Android `DashboardConfig.defaultProfile`.
+    - Zero-config `music_assistant.config_entry_id` auto-injection when enabled, blank,
+      and exactly 1 active `music_assistant` config entry exists in Home Assistant.
     """
     resolved = deepcopy(config)
+
+    for section_key in ("theme", "intercom", "doorbell"):
+        section = resolved.get(section_key)
+        if isinstance(section, dict):
+            _normalize_optional_strings(section)
+    intercom = resolved.get("intercom")
+    if isinstance(intercom, dict) and isinstance(intercom.get("peers"), list):
+        for peer in intercom["peers"]:
+            if isinstance(peer, dict):
+                _normalize_optional_strings(peer)
+
+    profiles = resolved.get("profiles")
+    profiles_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(profiles, list):
+        for profile in profiles:
+            if isinstance(profile, dict):
+                _normalize_profile_for_android(profile)
+                dev_id = profile.get("device_id")
+                if isinstance(dev_id, str) and dev_id.strip():
+                    profiles_by_id[dev_id.strip()] = profile
+
+    default_profile = resolved.get("default_profile")
+    if isinstance(default_profile, str):
+        key = default_profile.strip()
+        if key and key in profiles_by_id:
+            resolved["default_profile"] = deepcopy(profiles_by_id[key])
+        else:
+            resolved["default_profile"] = None
+    elif isinstance(default_profile, dict):
+        _normalize_profile_for_android(default_profile)
+
     ma = resolved.get("music_assistant")
     if ma is not None and not isinstance(ma, dict):
         return resolved

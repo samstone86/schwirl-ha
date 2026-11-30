@@ -432,9 +432,9 @@ def _validate_tiles(
         if not isinstance(label, str) or not label.strip():
             errors.append(f"{prefix}.label must be a non-empty plain-text label.")
 
-        span = tile.get("span", 1)
-        if not isinstance(span, int) or isinstance(span, bool) or not 1 <= span <= 4:
-            errors.append(f"{prefix}.span must be an integer between 1 and 4.")
+        span = tile.get("column_span", tile.get("span", 1))
+        if not isinstance(span, int) or isinstance(span, bool) or not 1 <= span <= 2:
+            errors.append(f"{prefix}.column_span must be an integer between 1 and 2.")
 
         tile_type = tile.get("type")
         if tile_type not in VALID_TILE_TYPES:

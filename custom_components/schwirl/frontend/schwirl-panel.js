@@ -870,7 +870,7 @@ class SchwirlConfigPanel extends HTMLElement {
           </div>
           <div class="field" style="max-width: 110px;">
             <label>Column Span</label>
-            <input type="number" min="1" max="4" data-tile-field="span" data-tidx="${idx}" value="${tile.span ?? 1}" />
+            <input type="number" min="1" max="2" data-tile-field="column_span" data-tidx="${idx}" value="${tile.column_span ?? tile.span ?? 1}" />
           </div>
           <div class="field" style="max-width: 160px;">
             <label>Icon Name</label>
@@ -892,7 +892,7 @@ class SchwirlConfigPanel extends HTMLElement {
 
     const tilesHtml = (page.tiles || [])
       .map((t) => {
-        const span = Math.min(cols, Math.max(1, Number(t.span) || 1));
+        const span = Math.min(cols, Math.max(1, Number(t.column_span ?? t.span) || 1));
         const liveState = t.entity_id && this._hass?.states?.[t.entity_id]?.state;
         const isActive = liveState === "on" || liveState === "playing" || liveState === "heat";
         return `
@@ -1259,8 +1259,11 @@ class SchwirlConfigPanel extends HTMLElement {
         if (!page) return;
         const tile = page.tiles[Number(el.dataset.tidx)];
         const f = el.dataset.tileField;
-        const numeric = f === "span" || f === "snapshot_interval_seconds";
+        const numeric = f === "column_span" || f === "span" || f === "snapshot_interval_seconds";
         const val = numeric ? Number(el.value) : el.value.trim();
+        if (f === "column_span") {
+          delete tile.span;
+        }
         if (!numeric && val === "" && (f.endsWith("_entity_id") || f === "target_device_id")) {
           delete tile[f];
         } else {

@@ -81,8 +81,8 @@ export function createDefaultTile(type, index) {
         label: "New Light",
         entity_id: "light.living_room",
         icon: "lightbulb",
-        span: 1,
-        supports_brightness: true,
+        column_span: 1,
+        supports_dimming: true,
         supports_color_temp: true,
       };
     case "climate":
@@ -92,7 +92,7 @@ export function createDefaultTile(type, index) {
         label: "Thermostat",
         entity_id: "climate.living_room",
         icon: "thermostat",
-        span: 2,
+        column_span: 2,
         min_temp_c: 16.0,
         max_temp_c: 28.0,
         step_c: 0.5,
@@ -104,7 +104,7 @@ export function createDefaultTile(type, index) {
         label: "Outlet",
         entity_id: "switch.outlet",
         icon: "power",
-        span: 1,
+        column_span: 1,
       };
     case "scene":
       return {
@@ -113,7 +113,7 @@ export function createDefaultTile(type, index) {
         label: "Evening Scene",
         entity_id: "scene.evening",
         icon: "auto_awesome",
-        span: 1,
+        column_span: 1,
       };
     case "media":
       return {
@@ -122,7 +122,7 @@ export function createDefaultTile(type, index) {
         label: "Speaker",
         entity_id: "media_player.living_room",
         icon: "music_note",
-        span: 2,
+        column_span: 2,
         music_assistant_enabled: true,
         group_members: [],
         quick_presets: [],
@@ -136,17 +136,17 @@ export function createDefaultTile(type, index) {
         stream_type: "hls",
         snapshot_interval_seconds: 10,
         icon: "videocam",
-        span: 2,
+        column_span: 2,
       };
     case "weather_clock":
       return {
         type: "weather_clock",
         id: `clock_${suffix}`,
         label: "Schwirl",
-        weather_entity_id: "",
-        indoor_temp_entity_id: "",
+        weather_entity_id: null,
+        indoor_temp_entity_id: null,
         use_24h_clock: true,
-        span: 2,
+        column_span: 2,
       };
     case "intercom_shortcut":
     default:
@@ -155,9 +155,9 @@ export function createDefaultTile(type, index) {
         id: `intercom_${suffix}`,
         label: "Broadcast All",
         action: "broadcast",
-        target_device_id: "",
+        target_device_id: null,
         icon: "campaign",
-        span: 1,
+        column_span: 1,
       };
   }
 }

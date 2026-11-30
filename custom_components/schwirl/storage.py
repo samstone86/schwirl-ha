@@ -102,7 +102,7 @@ def build_default_config() -> dict[str, Any]:
                                 "type": "weather_clock",
                                 "id": "clock_home",
                                 "label": "Schwirl",
-                                "span": 2,
+                                "column_span": 2,
                                 "use_24h_clock": True,
                             },
                             {
@@ -111,8 +111,8 @@ def build_default_config() -> dict[str, Any]:
                                 "label": "Hallway Light",
                                 "entity_id": "light.hallway",
                                 "icon": "lightbulb",
-                                "span": 1,
-                                "supports_brightness": True,
+                                "column_span": 1,
+                                "supports_dimming": True,
                                 "supports_color_temp": True,
                             },
                             {
@@ -121,7 +121,7 @@ def build_default_config() -> dict[str, Any]:
                                 "label": "Broadcast All",
                                 "action": "broadcast",
                                 "icon": "campaign",
-                                "span": 1,
+                                "column_span": 1,
                             },
                         ],
                     }
@@ -147,7 +147,7 @@ def build_default_config() -> dict[str, Any]:
                                 "type": "weather_clock",
                                 "id": "clock_kitchen",
                                 "label": "Kitchen",
-                                "span": 2,
+                                "column_span": 2,
                                 "use_24h_clock": True,
                             },
                             {
@@ -157,7 +157,7 @@ def build_default_config() -> dict[str, Any]:
                                 "action": "call",
                                 "target_device_id": "hallway-main",
                                 "icon": "call",
-                                "span": 1,
+                                "column_span": 1,
                             },
                         ],
                     }
@@ -183,7 +183,7 @@ def build_default_config() -> dict[str, Any]:
                                 "type": "weather_clock",
                                 "id": "clock_bedroom",
                                 "label": "Bedroom",
-                                "span": 2,
+                                "column_span": 2,
                                 "use_24h_clock": True,
                             },
                             {
@@ -192,7 +192,7 @@ def build_default_config() -> dict[str, Any]:
                                 "label": "Do Not Disturb",
                                 "action": "toggle_dnd",
                                 "icon": "do_not_disturb_on",
-                                "span": 2,
+                                "column_span": 2,
                             },
                         ],
                     }

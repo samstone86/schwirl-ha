@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-30
+
+### Fixed
+- Resolved string `default_profile` (`device_id`) to the matching full `DeviceProfile` object in `GET /api/schwirl/config` so Schwirl Android panels deserialize without `Expected JsonObject, but had JsonLiteral` errors
+- Aligned tile fields with Schwirl Android `ConfigModels.kt`: canonical `column_span` (`1..2`, normalizing legacy `span`), `supports_dimming` on light tiles (normalizing legacy `supports_brightness`), and converting blank optional `*_entity_id` / string fields to `null` before serving
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

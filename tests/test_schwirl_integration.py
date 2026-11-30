@@ -327,14 +327,33 @@ class TestSchwirlStorageAndHttp(unittest.TestCase):
             req_200 = types.SimpleNamespace(headers={})
             resp_200 = await view.get(req_200)
             self.assertEqual(200, resp_200.status)
-            self.assertEqual(initial_etag, resp_200.headers["ETag"])
+            served_etag = resp_200.headers["ETag"]
             self.assertEqual("no-cache", resp_200.headers["Cache-Control"])
             parsed = json.loads(resp_200.text)
-            self.assertEqual("hallway-main", parsed["default_profile"])
+            self.assertIsInstance(parsed["default_profile"], dict)
+            self.assertEqual("hallway-main", parsed["default_profile"]["device_id"])
+            # Stored config still holds string device_id for sidebar UI selection
+            self.assertEqual("hallway-main", store.config["default_profile"])
 
-            req_304 = types.SimpleNamespace(headers={"If-None-Match": initial_etag})
+            req_304 = types.SimpleNamespace(headers={"If-None-Match": served_etag})
             resp_304 = await view.get(req_304)
             self.assertEqual(304, resp_304.status)
+
+            # Verify legacy span/supports_brightness and blank optional fields normalize on serve
+            legacy = store.config
+            legacy["profiles"][0]["pages"][0]["tiles"][1]["span"] = 2
+            legacy["profiles"][0]["pages"][0]["tiles"][1].pop("column_span", None)
+            legacy["profiles"][0]["pages"][0]["tiles"][1]["supports_brightness"] = False
+            legacy["profiles"][0]["pages"][0]["tiles"][1].pop("supports_dimming", None)
+            legacy["profiles"][0]["pages"][0]["tiles"][0]["weather_entity_id"] = ""
+            normalized = http_api.resolve_served_config(legacy, hass)
+            norm_tiles = normalized["profiles"][0]["pages"][0]["tiles"]
+            self.assertEqual(2, norm_tiles[1]["column_span"])
+            self.assertNotIn("span", norm_tiles[1])
+            self.assertFalse(norm_tiles[1]["supports_dimming"])
+            self.assertNotIn("supports_brightness", norm_tiles[1])
+            self.assertIsNone(norm_tiles[0]["weather_entity_id"])
+            self.assertEqual("hallway-main", normalized["default_profile"]["device_id"])
 
             # Invalid config must NOT overwrite persisted valid config
             invalid = store.config
@@ -359,11 +378,14 @@ class TestSchwirlStorageAndHttp(unittest.TestCase):
             await store.async_load()
             view = http_api.SchwirlConfigView(store, hass)
 
-            # 0 entries -> untouched, ETag equals store ETag
+            # 0 entries -> untouched, ETag equals served ETag without MA entry
             resp_zero = await view.get(types.SimpleNamespace(headers={}))
             self.assertEqual(200, resp_zero.status)
             etag_zero = resp_zero.headers["ETag"]
-            self.assertEqual(store.etag, etag_zero)
+            expected_etag_zero = storage.SchwirlConfigStore.compute_etag(
+                http_api.resolve_served_config(store.config, hass)
+            )
+            self.assertEqual(expected_etag_zero, etag_zero)
             self.assertIsNone(json.loads(resp_zero.text)["music_assistant"]["config_entry_id"])
 
             # Exactly 1 active entry (+ 1 disabled entry ignored) -> auto-injected without mutating store
