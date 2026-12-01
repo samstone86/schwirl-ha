@@ -60,6 +60,7 @@ export const TILE_TYPE_DOMAINS = {
   camera: ["camera"],
   weather_clock: ["weather"],
   intercom_shortcut: [],
+  calendar: ["calendar"],
 };
 
 export const TILE_TYPES = [
@@ -71,6 +72,7 @@ export const TILE_TYPES = [
   "camera",
   "weather_clock",
   "intercom_shortcut",
+  "calendar",
 ];
 
 export const TILE_TYPE_LABELS = {
@@ -82,6 +84,7 @@ export const TILE_TYPE_LABELS = {
   camera: "Camera Snapshot",
   weather_clock: "Weather & Clock",
   intercom_shortcut: "Intercom Shortcut",
+  calendar: "Calendar & Waste",
 };
 
 /**
@@ -181,6 +184,19 @@ export function createDefaultTile(type, index, lang = "en") {
         indoor_temp_entity_id: null,
         use_24h_clock: true,
         column_span: 2,
+      };
+    case "calendar":
+      return {
+        type: "calendar",
+        id: `calendar_${suffix}`,
+        label: t("tile_default.calendar", lang),
+        icon: "calendar_month",
+        column_span: 2,
+        calendars: [],
+        waste_sensors: [],
+        days_ahead: 14,
+        max_preview_events: 4,
+        show_waste_banner: true,
       };
     case "intercom_shortcut":
     default:

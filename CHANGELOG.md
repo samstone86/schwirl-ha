@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Added
+- **Calendar & Waste Collection Schedule (`"calendar"`) tile support** matching Schwirl Android `CalendarTile` 1:1:
+  - Strict schema validation in `validator.py` for `"calendar"` tiles (`calendars[]` up to 16 `calendar.*` sources with `label`, `#RRGGBB` `color_hex`, and `standard`/`waste` `kind`; `waste_sensors[]` up to 16 `sensor.*` entries with `label`, `color_hex`, and `icon`; `days_ahead` `1..60`; `max_preview_events` `1..10`; `show_waste_banner` boolean) with structured error codes (`invalid_calendar_entity`, `invalid_sensor_entity`) mirrored in EN & DE
+  - Served-config normalization in `http_api.py` trimming `calendars[]` and `waste_sensors[]` entity IDs and converting blank optional strings to `null` for strict Android deserialization
+  - Home Assistant discovery helpers in `websocket_api.py` (`schwirl/config/get`): `calendar_entities` (with waste-calendar heuristic) and `waste_sensor_candidates` (detecting Waste Collection Schedule `daysTo`/`days`/`types` attributes and waste sensor names, extracting `days_to` and `next_date`)
+  - Visual sidebar configurator (`frontend/entity-helpers.js`, `frontend/schwirl-panel.js`, `frontend/i18n.js`): `"calendar"` as the 9th tile type, visual editor with days-ahead/max-preview/waste-banner settings, entity autocomplete, 1-click quick-add buttons for discovered calendars and waste sensors, `<input type="color">` + hex pickers, quick German/English bin color presets (Restmüll `#455A64`, Gelber Sack `#F9A825`, Altpapier `#1565C0`, Biomüll `#2E7D32`, Glas `#00897B`), live preview rendering across Compact/Medium/Expanded frames, and 100% EN/DE localization parity
+- Unit tests covering valid/invalid `"calendar"` tiles, served-config normalization, `calendar_entities` & `waste_sensor_candidates` WebSocket discovery, `0.5.0` version checks, and EN/DE i18n & validation-code parity
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

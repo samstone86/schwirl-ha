@@ -92,6 +92,35 @@ def _normalize_profile_for_android(profile: dict[str, Any]) -> None:
                 raw_brightness = tile.pop("supports_brightness", None)
                 if "supports_dimming" not in tile and isinstance(raw_brightness, bool):
                     tile["supports_dimming"] = raw_brightness
+            elif tile.get("type") == "calendar":
+                calendars = tile.get("calendars")
+                if isinstance(calendars, list):
+                    for cal in calendars:
+                        if not isinstance(cal, dict):
+                            continue
+                        if isinstance(cal.get("entity_id"), str):
+                            cal["entity_id"] = cal["entity_id"].strip()
+                        for opt_key in ("label", "color_hex"):
+                            if (
+                                opt_key in cal
+                                and isinstance(cal[opt_key], str)
+                                and not cal[opt_key].strip()
+                            ):
+                                cal[opt_key] = None
+                waste_sensors = tile.get("waste_sensors")
+                if isinstance(waste_sensors, list):
+                    for sensor in waste_sensors:
+                        if not isinstance(sensor, dict):
+                            continue
+                        if isinstance(sensor.get("entity_id"), str):
+                            sensor["entity_id"] = sensor["entity_id"].strip()
+                        for opt_key in ("label", "color_hex", "icon"):
+                            if (
+                                opt_key in sensor
+                                and isinstance(sensor[opt_key], str)
+                                and not sensor[opt_key].strip()
+                            ):
+                                sensor[opt_key] = None
 
 
 def resolve_served_config(

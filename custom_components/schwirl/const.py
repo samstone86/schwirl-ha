@@ -6,7 +6,7 @@ import re
 
 DOMAIN = "schwirl"
 NAME = "Schwirl"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 INTEGRATION_VERSION = VERSION
 
 STORAGE_KEY = f"{DOMAIN}.config"
@@ -53,6 +53,13 @@ VALID_MUSIC_MEDIA_TYPES = frozenset({"track", "album", "artist", "playlist", "ra
 VALID_MUSIC_ENQUEUE_MODES = frozenset({"play", "next", "add", "replace"})
 MAX_MEDIA_QUICK_PRESETS = 12
 MUSIC_ASSISTANT_DOMAIN = "music_assistant"
+VALID_CALENDAR_KINDS = frozenset({"standard", "waste"})
+MAX_CALENDAR_SOURCES = 16
+MAX_WASTE_SENSORS = 16
+MIN_CALENDAR_DAYS_AHEAD = 1
+MAX_CALENDAR_DAYS_AHEAD = 60
+MIN_CALENDAR_PREVIEW_EVENTS = 1
+MAX_CALENDAR_PREVIEW_EVENTS = 10
 VALID_TILE_TYPES = frozenset(
     {
         "light",
@@ -63,6 +70,7 @@ VALID_TILE_TYPES = frozenset(
         "camera",
         "weather_clock",
         "intercom_shortcut",
+        "calendar",
     }
 )
 

@@ -87,13 +87,16 @@ def _install_ha_stubs() -> None:
 
     class FakeStates:
         def __init__(self) -> None:
-            self._entity_ids: list[str] = []
+            self._states: list = []
 
         def set_entity_ids(self, entity_ids: list[str]) -> None:
-            self._entity_ids = list(entity_ids)
+            self._states = [types.SimpleNamespace(entity_id=eid) for eid in entity_ids]
+
+        def set_states(self, states: list) -> None:
+            self._states = list(states)
 
         def async_all(self) -> list:
-            return [types.SimpleNamespace(entity_id=eid) for eid in self._entity_ids]
+            return list(self._states)
 
     class FakeHass:
         def __init__(self) -> None:
@@ -515,6 +518,229 @@ class TestSchwirlValidator(unittest.TestCase):
             any(f"at most {const.MAX_INTERCOM_ICE_SERVERS}" in e for e in overflow_report.errors)
         )
 
+    def test_valid_calendar_tile_with_sources_and_waste_sensors(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_family",
+                "label": "Family & Waste",
+                "icon": "calendar_month",
+                "column_span": 2,
+                "days_ahead": 21,
+                "max_preview_events": 6,
+                "show_waste_banner": True,
+                "calendars": [
+                    {
+                        "entity_id": "calendar.family",
+                        "label": "Family",
+                        "color_hex": "#3B82F6",
+                        "kind": "standard",
+                    },
+                    {
+                        "entity_id": "calendar.abfallkalender",
+                        "label": "Abfall",
+                        "color_hex": "#455A64",
+                        "kind": "waste",
+                    },
+                    {
+                        "entity_id": "calendar.work",
+                    },
+                ],
+                "waste_sensors": [
+                    {
+                        "entity_id": "sensor.abfall_restmuell",
+                        "label": "Restmüll",
+                        "color_hex": "#455A64",
+                        "icon": "delete",
+                    },
+                    {
+                        "entity_id": "sensor.abfall_gelber_sack",
+                        "label": "Gelber Sack",
+                        "color_hex": "#F9A825",
+                        "icon": "recycling",
+                    },
+                    {
+                        "entity_id": "sensor.abfall_biomull",
+                    },
+                ],
+            }
+        )
+        # Minimal calendar tile with only required fields is also valid
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_minimal",
+                "label": "Calendar",
+            }
+        )
+        report = validator.validate_config(
+            cfg,
+            known_entity_ids={
+                "light.hallway",
+                "calendar.family",
+                "calendar.abfallkalender",
+                "sensor.abfall_restmuell",
+            },
+        )
+        self.assertTrue(report.is_valid, f"Unexpected errors: {report.errors}")
+        self.assertTrue(any("calendar.work" in w for w in report.warnings))
+        self.assertTrue(any("sensor.abfall_gelber_sack" in w for w in report.warnings))
+        self.assertFalse(any("calendar.family" in w for w in report.warnings))
+        self.assertFalse(any("sensor.abfall_restmuell" in w for w in report.warnings))
+
+    def test_rejects_invalid_calendar_tile_fields(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_bad",
+                "label": "Broken Calendar",
+                "icon": 123,
+                "days_ahead": 90,
+                "max_preview_events": 0,
+                "show_waste_banner": "yes",
+                "calendars": [
+                    {
+                        "entity_id": "sensor.wrong_domain",
+                        "label": 42,
+                        "color_hex": "blue",
+                        "kind": "holidays",
+                    },
+                    "not-an-object",
+                ],
+                "waste_sensors": [
+                    {
+                        "entity_id": "calendar.wrong_domain",
+                        "label": 99,
+                        "color_hex": "#12345",
+                        "icon": ["bad"],
+                    },
+                    "not-a-sensor",
+                ],
+            }
+        )
+        report = validator.validate_config(cfg)
+        self.assertFalse(report.is_valid)
+        self.assertTrue(any("days_ahead" in e for e in report.errors))
+        self.assertTrue(any("max_preview_events" in e for e in report.errors))
+        self.assertTrue(any("show_waste_banner" in e for e in report.errors))
+        self.assertTrue(any("calendars[0].entity_id" in e for e in report.errors))
+        self.assertTrue(any("calendars[0].label" in e for e in report.errors))
+        self.assertTrue(any("calendars[0].color_hex" in e for e in report.errors))
+        self.assertTrue(any("calendars[0].kind" in e for e in report.errors))
+        self.assertTrue(any("calendars[1]" in e for e in report.errors))
+        self.assertTrue(any("waste_sensors[0].entity_id" in e for e in report.errors))
+        self.assertTrue(any("waste_sensors[0].label" in e for e in report.errors))
+        self.assertTrue(any("waste_sensors[0].color_hex" in e for e in report.errors))
+        self.assertTrue(any("waste_sensors[0].icon" in e for e in report.errors))
+        self.assertTrue(any("waste_sensors[1]" in e for e in report.errors))
+
+        codes = {item["code"] for item in report.error_items}
+        self.assertTrue(
+            {
+                "int_range",
+                "must_be_boolean",
+                "must_be_string_or_null",
+                "invalid_calendar_entity",
+                "invalid_sensor_entity",
+                "invalid_hex_color",
+                "invalid_enum",
+                "must_be_object",
+            }.issubset(codes)
+        )
+        for item in report.error_items:
+            self.assertIn(item["code"], validator.VALIDATION_ERROR_CODES)
+
+        # Non-list & bool edge cases + > 16 items overflow
+        overflow_cfg = storage.build_default_config()
+        overflow_cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_overflow",
+                "label": "Overflow Calendar",
+                "days_ahead": True,
+                "max_preview_events": 11,
+                "calendars": [
+                    {"entity_id": f"calendar.cal_{i}"}
+                    for i in range(const.MAX_CALENDAR_SOURCES + 1)
+                ],
+                "waste_sensors": [
+                    {"entity_id": f"sensor.waste_{i}"}
+                    for i in range(const.MAX_WASTE_SENSORS + 1)
+                ],
+            }
+        )
+        overflow_report = validator.validate_config(overflow_cfg)
+        self.assertFalse(overflow_report.is_valid)
+        self.assertTrue(any("days_ahead" in e for e in overflow_report.errors))
+        self.assertTrue(any("max_preview_events" in e for e in overflow_report.errors))
+        self.assertTrue(any("calendars cannot exceed 16" in e for e in overflow_report.errors))
+        self.assertTrue(any("waste_sensors cannot exceed 16" in e for e in overflow_report.errors))
+
+        non_list_cfg = storage.build_default_config()
+        non_list_cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_non_list",
+                "label": "Non-list Calendar",
+                "calendars": "calendar.family",
+                "waste_sensors": "sensor.abfall",
+            }
+        )
+        non_list_report = validator.validate_config(non_list_cfg)
+        self.assertFalse(non_list_report.is_valid)
+        self.assertTrue(any("calendars must be a list" in e for e in non_list_report.errors))
+        self.assertTrue(any("waste_sensors must be a list" in e for e in non_list_report.errors))
+
+        # Explicit null lists must also be rejected (Android KioskJson rejects null for List)
+        null_list_cfg = storage.build_default_config()
+        null_list_cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_null_lists",
+                "label": "Null Lists Calendar",
+                "calendars": None,
+                "waste_sensors": None,
+            }
+        )
+        null_list_report = validator.validate_config(null_list_cfg)
+        self.assertFalse(null_list_report.is_valid)
+        null_list_codes = {(item["path"], item["code"]) for item in null_list_report.error_items}
+        self.assertIn(("profiles[0].pages[0].tiles[3].calendars", "must_be_list"), null_list_codes)
+        self.assertIn(
+            ("profiles[0].pages[0].tiles[3].waste_sensors", "must_be_list"), null_list_codes
+        )
+
+        # Duplicate entity_ids within calendars[] or waste_sensors[] must be rejected
+        dup_cfg = storage.build_default_config()
+        dup_cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_dups",
+                "label": "Duplicate Sources Calendar",
+                "calendars": [
+                    {"entity_id": "calendar.family"},
+                    {"entity_id": " calendar.family "},
+                ],
+                "waste_sensors": [
+                    {"entity_id": "sensor.abfall_restmuell"},
+                    {"entity_id": "sensor.abfall_restmuell"},
+                ],
+            }
+        )
+        dup_report = validator.validate_config(dup_cfg)
+        self.assertFalse(dup_report.is_valid)
+        dup_items = {(item["path"], item["code"], item["params"].get("value")) for item in dup_report.error_items}
+        self.assertIn(
+            ("profiles[0].pages[0].tiles[3].calendars[1].entity_id", "duplicate_value", "calendar.family"),
+            dup_items,
+        )
+        self.assertIn(
+            ("profiles[0].pages[0].tiles[3].waste_sensors[1].entity_id", "duplicate_value", "sensor.abfall_restmuell"),
+            dup_items,
+        )
+
 
 class TestSchwirlStorageAndHttp(unittest.TestCase):
     def test_storage_bootstrap_save_and_http_etag_304(self) -> None:
@@ -697,6 +923,49 @@ class TestSchwirlStorageAndHttp(unittest.TestCase):
         # Input config must not be mutated
         self.assertEqual("   ", cfg["intercom"]["ice_servers"][0]["username"])
         self.assertEqual("", cfg["intercom"]["ice_servers"][0]["credential"])
+
+    def test_resolve_served_config_normalizes_calendar_tile_optional_strings(self) -> None:
+        hass = HomeAssistant()
+        cfg = storage.build_default_config()
+        cfg["profiles"][0]["pages"][0]["tiles"].append(
+            {
+                "type": "calendar",
+                "id": "cal_norm",
+                "label": "Calendar",
+                "icon": "",
+                "column_span": 2,
+                "calendars": [
+                    {
+                        "entity_id": "  calendar.family  ",
+                        "label": "   ",
+                        "color_hex": "",
+                        "kind": "standard",
+                    }
+                ],
+                "waste_sensors": [
+                    {
+                        "entity_id": " sensor.abfall_restmuell ",
+                        "label": "",
+                        "color_hex": "  ",
+                        "icon": "",
+                    }
+                ],
+            }
+        )
+        resolved = http_api.resolve_served_config(cfg, hass)
+        cal_tile = resolved["profiles"][0]["pages"][0]["tiles"][-1]
+        self.assertIsNone(cal_tile["icon"])
+        self.assertEqual("calendar.family", cal_tile["calendars"][0]["entity_id"])
+        self.assertIsNone(cal_tile["calendars"][0]["label"])
+        self.assertIsNone(cal_tile["calendars"][0]["color_hex"])
+        self.assertEqual("sensor.abfall_restmuell", cal_tile["waste_sensors"][0]["entity_id"])
+        self.assertIsNone(cal_tile["waste_sensors"][0]["label"])
+        self.assertIsNone(cal_tile["waste_sensors"][0]["color_hex"])
+        self.assertIsNone(cal_tile["waste_sensors"][0]["icon"])
+        # Input config must remain untouched
+        orig_tile = cfg["profiles"][0]["pages"][0]["tiles"][-1]
+        self.assertEqual("", orig_tile["calendars"][0]["color_hex"])
+        self.assertEqual("", orig_tile["waste_sensors"][0]["icon"])
 
 
 class TestSchwirlServices(unittest.TestCase):
@@ -922,8 +1191,10 @@ class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
             self.assertEqual([], conn.errors)
             self.assertEqual(1, len(conn.results))
             _, res = conn.results[0]
-            self.assertEqual("0.4.0", res["integration_version"])
+            self.assertEqual("0.5.0", res["integration_version"])
             self.assertEqual(const.INTEGRATION_VERSION, res["integration_version"])
+            self.assertEqual([], res["calendar_entities"])
+            self.assertEqual([], res["waste_sensor_candidates"])
             self.assertIn("error_items", res["validation"])
             self.assertIn("warning_items", res["validation"])
             self.assertTrue(
@@ -962,6 +1233,140 @@ class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_websocket_calendar_and_waste_sensor_discovery(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            hass.states.set_states(
+                [
+                    types.SimpleNamespace(
+                        entity_id="calendar.family",
+                        state="off",
+                        attributes={"friendly_name": "Family Google Calendar"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="calendar.abfallkalender",
+                        state="on",
+                        attributes={"friendly_name": "Abfallkalender"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="calendar.green_bin",
+                        state="off",
+                        attributes={"friendly_name": "Green Bin"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="calendar.cabin_bookings",
+                        state="off",
+                        attributes={"friendly_name": "Cabin Bookings"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="sensor.abfall_restmuell",
+                        state="Restmüll in 0 days",
+                        attributes={
+                            "friendly_name": "Restmüll",
+                            "daysTo": 0,
+                            "2026-12-01": "Restmüll",
+                            "2026-12-15": "Restmüll",
+                        },
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="sensor.custom_schedule",
+                        state="Gelber Sack in 3 days",
+                        attributes={
+                            "friendly_name": "Custom Pickup",
+                            "days": "3",
+                            "types": ["Gelber Sack"],
+                            "next_date": "2026-12-04",
+                        },
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="sensor.altpapier_tonne",
+                        state="in 5 Tagen",
+                        attributes={"friendly_name": "Altpapier Tonne"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="sensor.living_room_temperature",
+                        state="21.5",
+                        attributes={"friendly_name": "Living Room Temperature"},
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="light.hallway",
+                        state="off",
+                        attributes={"friendly_name": "Hallway Light"},
+                    ),
+                ]
+            )
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {
+                "entry_1": {
+                    "store": store,
+                    "presence": tracker,
+                }
+            }
+
+            conn = _FakeWsConnection()
+            websocket_api.ws_config_get(hass, conn, {"id": 10, "type": "schwirl/config/get"})
+            self.assertEqual([], conn.errors)
+            _, res = conn.results[0]
+
+            self.assertEqual(
+                [
+                    {
+                        "entity_id": "calendar.abfallkalender",
+                        "name": "Abfallkalender",
+                        "is_waste_candidate": True,
+                    },
+                    {
+                        "entity_id": "calendar.cabin_bookings",
+                        "name": "Cabin Bookings",
+                        "is_waste_candidate": False,
+                    },
+                    {
+                        "entity_id": "calendar.family",
+                        "name": "Family Google Calendar",
+                        "is_waste_candidate": False,
+                    },
+                    {
+                        "entity_id": "calendar.green_bin",
+                        "name": "Green Bin",
+                        "is_waste_candidate": True,
+                    },
+                ],
+                res["calendar_entities"],
+            )
+
+            self.assertEqual(
+                [
+                    {
+                        "entity_id": "sensor.abfall_restmuell",
+                        "name": "Restmüll",
+                        "state": "Restmüll in 0 days",
+                        "days_to": 0,
+                        "next_date": "2026-12-01",
+                    },
+                    {
+                        "entity_id": "sensor.altpapier_tonne",
+                        "name": "Altpapier Tonne",
+                        "state": "in 5 Tagen",
+                        "days_to": None,
+                        "next_date": None,
+                    },
+                    {
+                        "entity_id": "sensor.custom_schedule",
+                        "name": "Custom Pickup",
+                        "state": "Gelber Sack in 3 days",
+                        "days_to": 3,
+                        "next_date": "2026-12-04",
+                    },
+                ],
+                res["waste_sensor_candidates"],
+            )
+            tracker.stop()
+
+        asyncio.run(_run())
+
 
 class TestMarketplaceManifestAndFrontend(unittest.TestCase):
     def test_manifest_follows_hassfest_and_marketplace_rules(self) -> None:
@@ -975,7 +1380,7 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(const.VERSION, manifest["version"])
         self.assertEqual(const.INTEGRATION_VERSION, manifest["version"])
-        self.assertEqual("0.4.0", manifest["version"])
+        self.assertEqual("0.5.0", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
 
@@ -1078,8 +1483,18 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertIn("quick_presets", panel_js)
         self.assertIn("ice_servers", panel_js)
         self.assertIn("send_alert", panel_js)
+        self.assertIn("calendar_entities", panel_js)
+        self.assertIn("waste_sensor_candidates", panel_js)
+        self.assertIn("waste_sensors", panel_js)
+        self.assertIn("show_waste_banner", panel_js)
+        for preset_hex in ("#455A64", "#F9A825", "#1565C0", "#2E7D32", "#00897B"):
+            self.assertIn(preset_hex, panel_js)
+        helpers_js = (frontend_dir / "entity-helpers.js").read_text(encoding="utf-8")
+        self.assertIn('"calendar"', helpers_js)
         self.assertIn("schwirl_panel_language", i18n_js)
         self.assertIn("Send Test Companion Alert", i18n_js)
+        self.assertIn("Calendar & Waste", i18n_js)
+        self.assertIn("Kalender & Müllabfuhr", i18n_js)
 
 
 if __name__ == "__main__":

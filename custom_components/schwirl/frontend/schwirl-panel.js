@@ -19,8 +19,19 @@ const TAB_IDS = ["profiles", "pages", "intercom", "theme", "raw"];
 
 const MAX_QUICK_PRESETS = 12;
 const MAX_ICE_SERVERS = 8;
+const MAX_CALENDAR_SOURCES = 16;
+const MAX_WASTE_SENSORS = 16;
 const MUSIC_MEDIA_TYPES = ["radio", "playlist", "album", "artist", "track", "podcast"];
 const MUSIC_ENQUEUE_MODES = ["play", "next", "add", "replace"];
+const CALENDAR_KINDS = ["standard", "waste"];
+const WASTE_BIN_PRESETS = [
+  { key: "tile.calendar.preset.restmuell", color: "#455A64", icon: "delete" },
+  { key: "tile.calendar.preset.gelber_sack", color: "#F9A825", icon: "recycling" },
+  { key: "tile.calendar.preset.altpapier", color: "#1565C0", icon: "recycling" },
+  { key: "tile.calendar.preset.biomull", color: "#2E7D32", icon: "compost" },
+  { key: "tile.calendar.preset.glas", color: "#00897B", icon: "recycling" },
+];
+const HEX_COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/;
 
 /**
  * Native Home Assistant custom sidebar panel (`schwirl-config-panel`) for visual configuration
@@ -55,6 +66,8 @@ class SchwirlConfigPanel extends HTMLElement {
     };
     this._presence = {};
     this._musicAssistantEntries = [];
+    this._calendarEntities = [];
+    this._wasteSensorCandidates = [];
     this._toast = null;
     this._dirty = false;
   }
@@ -132,6 +145,12 @@ class SchwirlConfigPanel extends HTMLElement {
       this._presence = result.presence || {};
       this._musicAssistantEntries = Array.isArray(result.music_assistant_entries)
         ? result.music_assistant_entries
+        : [];
+      this._calendarEntities = Array.isArray(result.calendar_entities)
+        ? result.calendar_entities
+        : [];
+      this._wasteSensorCandidates = Array.isArray(result.waste_sensor_candidates)
+        ? result.waste_sensor_candidates
         : [];
       this._dirty = false;
       this._loaded = true;
@@ -601,6 +620,67 @@ class SchwirlConfigPanel extends HTMLElement {
         .hint {
           margin: 4px 0 0; font-size: 12px; color: var(--secondary-text-color, #9aa4b2);
         }
+        .color-input-group {
+          display: flex; align-items: center; gap: 6px;
+        }
+        .color-swatch-input {
+          width: 36px !important; height: 34px; padding: 2px !important;
+          border-radius: 8px; cursor: pointer; flex-shrink: 0;
+        }
+        .quick-add-box {
+          margin-bottom: 10px;
+        }
+        .quick-add-label {
+          font-size: 11.5px; color: var(--secondary-text-color, #9aa4b2); margin-bottom: 6px;
+        }
+        .quick-add-list {
+          display: flex; flex-wrap: wrap; gap: 6px;
+        }
+        .quick-add-btn {
+          display: inline-flex; align-items: center; gap: 5px;
+          padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+          border: 1px solid rgba(233,169,75,0.42); background: rgba(233,169,75,0.12);
+          color: var(--primary-text-color, #f8fafc); cursor: pointer;
+        }
+        .quick-add-btn:hover { background: rgba(233,169,75,0.24); }
+        .quick-add-tag {
+          padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+          background: rgba(255,255,255,0.12); color: #e2e8f0;
+        }
+        .bin-preset-row {
+          display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px;
+        }
+        .bin-preset-btn {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 4px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
+          background: rgba(255,255,255,0.03); color: var(--primary-text-color, #f1f5f9);
+          cursor: pointer;
+        }
+        .bin-preset-btn:hover { background: rgba(255,255,255,0.1); }
+        .bin-preset-btn.active { border-color: var(--schwirl-accent); background: rgba(233,169,75,0.16); }
+        .swatch-dot {
+          width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+          border: 1px solid rgba(255,255,255,0.35);
+        }
+        .preview-cal-waste {
+          display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px;
+        }
+        .preview-cal-pill {
+          display: inline-flex; align-items: center; gap: 4px;
+          padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+          background: rgba(255,255,255,0.09); color: #f8fafc;
+        }
+        .preview-cal-events {
+          display: flex; flex-direction: column; gap: 4px; margin-top: 6px;
+        }
+        .preview-cal-event {
+          display: flex; align-items: center; gap: 6px; font-size: 11px; color: #e5e7eb;
+          overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+        }
+        .preview-cal-bar {
+          width: 3px; height: 13px; border-radius: 2px; flex-shrink: 0;
+        }
       </style>
 
       ${renderEntityDatalist("dl-all", this._hass, null)}
@@ -611,6 +691,7 @@ class SchwirlConfigPanel extends HTMLElement {
       ${renderEntityDatalist("dl-media", this._hass, ["media_player"])}
       ${renderEntityDatalist("dl-camera", this._hass, ["camera"])}
       ${renderEntityDatalist("dl-weather", this._hass, ["weather"])}
+      ${renderEntityDatalist("dl-calendar", this._hass, ["calendar"])}
       ${renderEntityDatalist("dl-sensor", this._hass, ["sensor"])}
       ${renderEntityDatalist("dl-dnd", this._hass, ["input_boolean"])}
 
@@ -1046,6 +1127,9 @@ class SchwirlConfigPanel extends HTMLElement {
         </div>
       `;
     }
+    if (type === "calendar") {
+      extraFields += this._renderCalendarTileEditor(tile, idx);
+    }
 
     return `
       <div class="tile-item">
@@ -1076,6 +1160,338 @@ class SchwirlConfigPanel extends HTMLElement {
     `;
   }
 
+  _guessWasteBinPreset(rawText) {
+    const text = String(rawText || "").toLowerCase();
+    if (text.includes("gelb") || text.includes("wertstoff") || text.includes("plastic") || text.includes("yellow")) {
+      return WASTE_BIN_PRESETS[1];
+    }
+    if (text.includes("papier") || text.includes("paper") || text.includes("pappe") || text.includes("blau")) {
+      return WASTE_BIN_PRESETS[2];
+    }
+    if (text.includes("bio") || text.includes("compost") || text.includes("organic") || text.includes("grün") || text.includes("gruen")) {
+      return WASTE_BIN_PRESETS[3];
+    }
+    if (text.includes("glas") || text.includes("glass")) {
+      return WASTE_BIN_PRESETS[4];
+    }
+    return WASTE_BIN_PRESETS[0];
+  }
+
+  _formatDaysBadge(daysTo) {
+    if (typeof daysTo !== "number" || Number.isNaN(daysTo)) return "";
+    if (daysTo === 0) return this._t("tile.calendar.today");
+    if (daysTo === 1) return this._t("tile.calendar.tomorrow");
+    return this._t("tile.calendar.days_short", { days: daysTo });
+  }
+
+  _renderCalendarTileEditor(tile, idx) {
+    const calendars = Array.isArray(tile.calendars) ? tile.calendars : [];
+    const wasteSensors = Array.isArray(tile.waste_sensors) ? tile.waste_sensors : [];
+    const showWasteBanner = tile.show_waste_banner !== false;
+
+    const configuredCalIds = new Set(calendars.map((c) => c?.entity_id).filter(Boolean));
+    const quickCalendars = (this._calendarEntities || []).filter(
+      (c) => !configuredCalIds.has(c.entity_id)
+    );
+
+    const configuredWasteIds = new Set(wasteSensors.map((s) => s?.entity_id).filter(Boolean));
+    const quickWasteSensors = (this._wasteSensorCandidates || []).filter(
+      (s) => !configuredWasteIds.has(s.entity_id)
+    );
+
+    const quickCalHtml = quickCalendars.length
+      ? `
+        <div class="quick-add-box">
+          <div class="quick-add-label">${escapeHtml(this._t("tile.calendar.quick_add_calendars"))}</div>
+          <div class="quick-add-list">
+            ${quickCalendars
+              .map(
+                (cal) => `
+                <button
+                  type="button"
+                  class="quick-add-btn"
+                  data-cal-quick-add="${idx}"
+                  data-entity-id="${escapeHtml(cal.entity_id)}"
+                  data-label="${escapeHtml(cal.name || "")}"
+                  data-is-waste="${cal.is_waste_candidate ? "true" : "false"}"
+                  ${calendars.length >= MAX_CALENDAR_SOURCES ? "disabled" : ""}
+                >
+                  <span>+ ${escapeHtml(cal.name || cal.entity_id)}</span>
+                  ${cal.is_waste_candidate ? `<span class="quick-add-tag">${escapeHtml(this._t("tile.calendar.waste_badge"))}</span>` : ""}
+                </button>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+    const calRowsHtml = calendars.length
+      ? calendars
+          .map((cal, cIdx) => {
+            const colorHex = typeof cal.color_hex === "string" ? cal.color_hex : "";
+            const pickerVal = HEX_COLOR_PATTERN.test(colorHex) ? colorHex : "#3B82F6";
+            const kind = cal.kind === "waste" ? "waste" : "standard";
+            return `
+              <div class="preset-row">
+                <div class="tile-head" style="margin-bottom: 8px;">
+                  <strong style="font-size: 12.5px;">${escapeHtml(this._t("tile.calendar.source_heading", { index: cIdx + 1 }))}</strong>
+                  <button type="button" class="btn sm danger" data-cal-del="${idx}" data-cidx="${cIdx}">${escapeHtml(this._t("tile.calendar.btn_remove"))}</button>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.entity_id"))}</label>
+                    <input list="dl-calendar" data-cal-field="entity_id" data-tidx="${idx}" data-cidx="${cIdx}" value="${escapeHtml(cal.entity_id || "")}" placeholder="${escapeHtml(this._t("tile.calendar.placeholder.entity_id"))}" />
+                  </div>
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.label"))}</label>
+                    <input data-cal-field="label" data-tidx="${idx}" data-cidx="${cIdx}" value="${escapeHtml(cal.label || "")}" placeholder="${escapeHtml(this._t("tile.calendar.placeholder.label"))}" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.color"))}</label>
+                    <div class="color-input-group">
+                      <input type="color" class="color-swatch-input" data-cal-color-picker="color_hex" data-tidx="${idx}" data-cidx="${cIdx}" value="${escapeHtml(pickerVal)}" />
+                      <input data-cal-field="color_hex" data-tidx="${idx}" data-cidx="${cIdx}" value="${escapeHtml(colorHex)}" placeholder="#3B82F6" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.kind"))}</label>
+                    <select data-cal-field="kind" data-tidx="${idx}" data-cidx="${cIdx}">
+                      ${CALENDAR_KINDS.map(
+                        (k) =>
+                          `<option value="${k}" ${kind === k ? "selected" : ""}>${escapeHtml(this._t(`tile.calendar.kind.${k}`))}</option>`
+                      ).join("")}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<p class="hint">${escapeHtml(this._t("tile.calendar.no_sources"))}</p>`;
+
+    const quickWasteHtml = quickWasteSensors.length
+      ? `
+        <div class="quick-add-box">
+          <div class="quick-add-label">${escapeHtml(this._t("tile.calendar.quick_add_waste"))}</div>
+          <div class="quick-add-list">
+            ${quickWasteSensors
+              .map((cand) => {
+                const daysBadge = this._formatDaysBadge(cand.days_to);
+                const metaTag = daysBadge || cand.state || "";
+                return `
+                  <button
+                    type="button"
+                    class="quick-add-btn"
+                    data-waste-quick-add="${idx}"
+                    data-entity-id="${escapeHtml(cand.entity_id)}"
+                    data-label="${escapeHtml(cand.name || "")}"
+                    ${wasteSensors.length >= MAX_WASTE_SENSORS ? "disabled" : ""}
+                  >
+                    <span>+ ${escapeHtml(cand.name || cand.entity_id)}</span>
+                    ${metaTag ? `<span class="quick-add-tag">${escapeHtml(metaTag)}</span>` : ""}
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+    const wasteRowsHtml = wasteSensors.length
+      ? wasteSensors
+          .map((sensor, sIdx) => {
+            const colorHex = typeof sensor.color_hex === "string" ? sensor.color_hex : "";
+            const pickerVal = HEX_COLOR_PATTERN.test(colorHex) ? colorHex : "#455A64";
+            return `
+              <div class="preset-row">
+                <div class="tile-head" style="margin-bottom: 8px;">
+                  <strong style="font-size: 12.5px;">${escapeHtml(this._t("tile.calendar.waste_sensor_heading", { index: sIdx + 1 }))}</strong>
+                  <button type="button" class="btn sm danger" data-waste-del="${idx}" data-sidx="${sIdx}">${escapeHtml(this._t("tile.calendar.btn_remove"))}</button>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.sensor_entity_id"))}</label>
+                    <input list="dl-sensor" data-waste-field="entity_id" data-tidx="${idx}" data-sidx="${sIdx}" value="${escapeHtml(sensor.entity_id || "")}" placeholder="${escapeHtml(this._t("tile.calendar.placeholder.sensor_entity_id"))}" />
+                  </div>
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.label"))}</label>
+                    <input data-waste-field="label" data-tidx="${idx}" data-sidx="${sIdx}" value="${escapeHtml(sensor.label || "")}" placeholder="${escapeHtml(this._t("tile.calendar.placeholder.waste_label"))}" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.color"))}</label>
+                    <div class="color-input-group">
+                      <input type="color" class="color-swatch-input" data-waste-color-picker="color_hex" data-tidx="${idx}" data-sidx="${sIdx}" value="${escapeHtml(pickerVal)}" />
+                      <input data-waste-field="color_hex" data-tidx="${idx}" data-sidx="${sIdx}" value="${escapeHtml(colorHex)}" placeholder="#455A64" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>${escapeHtml(this._t("tile.calendar.field.icon"))}</label>
+                    <input data-waste-field="icon" data-tidx="${idx}" data-sidx="${sIdx}" value="${escapeHtml(sensor.icon || "")}" placeholder="${escapeHtml(this._t("tile.calendar.placeholder.icon"))}" />
+                  </div>
+                </div>
+                <div class="field" style="margin-bottom: 0;">
+                  <label>${escapeHtml(this._t("tile.calendar.presets_label"))}</label>
+                  <div class="bin-preset-row">
+                    ${WASTE_BIN_PRESETS.map(
+                      (preset) => `
+                        <button
+                          type="button"
+                          class="bin-preset-btn ${colorHex.toUpperCase() === preset.color ? "active" : ""}"
+                          data-waste-preset-color="${preset.color}"
+                          data-waste-preset-icon="${preset.icon}"
+                          data-tidx="${idx}"
+                          data-sidx="${sIdx}"
+                          title="${escapeHtml(preset.color)}"
+                        >
+                          <span class="swatch-dot" style="background: ${preset.color};"></span>
+                          <span>${escapeHtml(this._t(preset.key))}</span>
+                        </button>
+                      `
+                    ).join("")}
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<p class="hint">${escapeHtml(this._t("tile.calendar.no_waste_sensors"))}</p>`;
+
+    return `
+      <div class="row">
+        <div class="field">
+          <label>${escapeHtml(this._t("tile.calendar.field.days_ahead"))}</label>
+          <input type="number" min="1" max="60" data-tile-field="days_ahead" data-tidx="${idx}" value="${tile.days_ahead ?? 14}" />
+        </div>
+        <div class="field">
+          <label>${escapeHtml(this._t("tile.calendar.field.max_preview_events"))}</label>
+          <input type="number" min="1" max="10" data-tile-field="max_preview_events" data-tidx="${idx}" value="${tile.max_preview_events ?? 4}" />
+        </div>
+        <div class="field" style="flex: 0 0 auto; justify-content: flex-end;">
+          <label class="toggle-row" style="margin-top: 16px;">
+            <input type="checkbox" data-tile-bool="show_waste_banner" data-tidx="${idx}" ${showWasteBanner ? "checked" : ""} />
+            <span>${escapeHtml(this._t("tile.calendar.field.show_waste_banner"))}</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="sub-section">
+        <div class="tile-head" style="margin-bottom: 8px;">
+          <h3 style="margin: 0;">${escapeHtml(this._t("tile.calendar.sources_heading", { count: calendars.length, max: MAX_CALENDAR_SOURCES }))}</h3>
+          <button type="button" class="btn sm" data-cal-add="${idx}" ${calendars.length >= MAX_CALENDAR_SOURCES ? "disabled" : ""}>${escapeHtml(this._t("tile.calendar.btn_add_source"))}</button>
+        </div>
+        ${quickCalHtml}
+        ${calRowsHtml}
+      </div>
+
+      <div class="sub-section">
+        <div class="tile-head" style="margin-bottom: 8px;">
+          <h3 style="margin: 0;">${escapeHtml(this._t("tile.calendar.waste_sensors_heading", { count: wasteSensors.length, max: MAX_WASTE_SENSORS }))}</h3>
+          <button type="button" class="btn sm" data-waste-add="${idx}" ${wasteSensors.length >= MAX_WASTE_SENSORS ? "disabled" : ""}>${escapeHtml(this._t("tile.calendar.btn_add_waste_sensor"))}</button>
+        </div>
+        ${quickWasteHtml}
+        ${wasteRowsHtml}
+      </div>
+    `;
+  }
+
+  _renderCalendarPreviewTile(tItem, span, formFactor) {
+    const calendars = Array.isArray(tItem.calendars) ? tItem.calendars : [];
+    const wasteSensors = Array.isArray(tItem.waste_sensors) ? tItem.waste_sensors : [];
+    const daysAhead = Number(tItem.days_ahead) || 14;
+    const maxPreview = Math.min(
+      formFactor === "compact" ? 2 : 3,
+      Math.max(1, Number(tItem.max_preview_events) || 4)
+    );
+    const showWasteBanner = tItem.show_waste_banner !== false;
+
+    const wastePills = [];
+    if (showWasteBanner) {
+      for (const sensor of wasteSensors.slice(0, 3)) {
+        const stateObj = sensor?.entity_id ? this._hass?.states?.[sensor.entity_id] : null;
+        const color = HEX_COLOR_PATTERN.test(sensor?.color_hex || "") ? sensor.color_hex : "#455A64";
+        const name = sensor?.label || stateObj?.attributes?.friendly_name || sensor?.entity_id || "";
+        const rawDays = stateObj?.attributes?.daysTo ?? stateObj?.attributes?.days;
+        const badge = typeof rawDays === "number" ? this._formatDaysBadge(rawDays) : "";
+        if (name) {
+          wastePills.push({ name, color, badge });
+        }
+      }
+      if (!wastePills.length) {
+        for (const cal of calendars.filter((c) => c?.kind === "waste").slice(0, 2)) {
+          const color = HEX_COLOR_PATTERN.test(cal?.color_hex || "") ? cal.color_hex : "#F9A825";
+          const name = cal?.label || cal?.entity_id || "";
+          if (name) {
+            wastePills.push({ name, color, badge: "" });
+          }
+        }
+      }
+    }
+
+    const previewEvents = [];
+    for (const cal of calendars.slice(0, maxPreview)) {
+      const stateObj = cal?.entity_id ? this._hass?.states?.[cal.entity_id] : null;
+      const color = HEX_COLOR_PATTERN.test(cal?.color_hex || "")
+        ? cal.color_hex
+        : cal?.kind === "waste"
+          ? "#F9A825"
+          : "#3B82F6";
+      const summary =
+        stateObj?.attributes?.message ||
+        cal?.label ||
+        stateObj?.attributes?.friendly_name ||
+        cal?.entity_id ||
+        "";
+      if (summary) {
+        previewEvents.push({ summary, color });
+      }
+    }
+
+    const meta =
+      calendars.length || wasteSensors.length
+        ? this._t("tile.calendar.preview_meta", {
+            calendars: calendars.length,
+            waste: wasteSensors.length,
+            days: daysAhead,
+          })
+        : this._t("tile.calendar.preview_empty");
+
+    return `
+      <div class="preview-tile" style="grid-column: span ${span};">
+        <div>
+          <div class="preview-title">${escapeHtml(tItem.label || tItem.id)}</div>
+          <div class="preview-sub">${escapeHtml(meta)}</div>
+        </div>
+        ${
+          wastePills.length
+            ? `<div class="preview-cal-waste">${wastePills
+                .map(
+                  (p) =>
+                    `<span class="preview-cal-pill"><span class="swatch-dot" style="background:${escapeHtml(p.color)};"></span><span>${escapeHtml(p.name)}${p.badge ? ` · ${escapeHtml(p.badge)}` : ""}</span></span>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+        ${
+          previewEvents.length
+            ? `<div class="preview-cal-events">${previewEvents
+                .map(
+                  (ev) =>
+                    `<div class="preview-cal-event"><span class="preview-cal-bar" style="background:${escapeHtml(ev.color)};"></span><span>${escapeHtml(ev.summary)}</span></div>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
   _renderLivePreview(profile, page) {
     const lang = this._lang();
     const cols =
@@ -1088,6 +1504,9 @@ class SchwirlConfigPanel extends HTMLElement {
     const tilesHtml = (page.tiles || [])
       .map((tItem) => {
         const span = Math.min(cols, Math.max(1, Number(tItem.column_span ?? tItem.span) || 1));
+        if (tItem.type === "calendar") {
+          return this._renderCalendarPreviewTile(tItem, span, profile.form_factor);
+        }
         const liveState = tItem.entity_id && this._hass?.states?.[tItem.entity_id]?.state;
         const isActive = liveState === "on" || liveState === "playing" || liveState === "heat";
         return `
@@ -1526,7 +1945,12 @@ class SchwirlConfigPanel extends HTMLElement {
         if (!page) return;
         const tile = page.tiles[Number(el.dataset.tidx)];
         const f = el.dataset.tileField;
-        const numeric = f === "column_span" || f === "span" || f === "snapshot_interval_seconds";
+        const numeric =
+          f === "column_span" ||
+          f === "span" ||
+          f === "snapshot_interval_seconds" ||
+          f === "days_ahead" ||
+          f === "max_preview_events";
         const val = numeric ? Number(el.value) : el.value.trim();
         if (f === "column_span") {
           delete tile.span;
@@ -1637,6 +2061,172 @@ class SchwirlConfigPanel extends HTMLElement {
         const preset = tile?.quick_presets?.[Number(el.dataset.pidx)];
         if (!preset) return;
         preset[el.dataset.presetBool] = Boolean(el.checked);
+        this._markDirty();
+      })
+    );
+
+    // Calendar & Waste tile events
+    r.querySelectorAll("[data-cal-add]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.calAdd)];
+        tile.calendars = Array.isArray(tile.calendars) ? tile.calendars : [];
+        if (tile.calendars.length >= MAX_CALENDAR_SOURCES) return;
+        tile.calendars.push({
+          entity_id: "",
+          label: null,
+          color_hex: "#3B82F6",
+          kind: "standard",
+        });
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-cal-quick-add]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.calQuickAdd)];
+        tile.calendars = Array.isArray(tile.calendars) ? tile.calendars : [];
+        if (tile.calendars.length >= MAX_CALENDAR_SOURCES) return;
+        const entityId = btn.dataset.entityId || "";
+        if (!entityId || tile.calendars.some((c) => c?.entity_id === entityId)) return;
+        const isWaste = btn.dataset.isWaste === "true";
+        const label = (btn.dataset.label || "").trim() || null;
+        const preset = isWaste ? this._guessWasteBinPreset(`${entityId} ${label || ""}`) : null;
+        tile.calendars.push({
+          entity_id: entityId,
+          label,
+          color_hex: preset ? preset.color : "#3B82F6",
+          kind: isWaste ? "waste" : "standard",
+        });
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-cal-del]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.calDel)];
+        if (!Array.isArray(tile.calendars)) return;
+        tile.calendars.splice(Number(btn.dataset.cidx), 1);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-cal-field]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const cal = tile?.calendars?.[Number(el.dataset.cidx)];
+        if (!cal) return;
+        const f = el.dataset.calField;
+        const val = el.value.trim();
+        if (val === "" && (f === "label" || f === "color_hex")) {
+          cal[f] = null;
+        } else {
+          cal[f] = val;
+        }
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-cal-color-picker]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const cal = tile?.calendars?.[Number(el.dataset.cidx)];
+        if (!cal) return;
+        cal.color_hex = el.value.toUpperCase();
+        this._markDirty();
+      })
+    );
+
+    r.querySelectorAll("[data-waste-add]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.wasteAdd)];
+        tile.waste_sensors = Array.isArray(tile.waste_sensors) ? tile.waste_sensors : [];
+        if (tile.waste_sensors.length >= MAX_WASTE_SENSORS) return;
+        tile.waste_sensors.push({
+          entity_id: "",
+          label: null,
+          color_hex: "#455A64",
+          icon: "delete",
+        });
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-waste-quick-add]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.wasteQuickAdd)];
+        tile.waste_sensors = Array.isArray(tile.waste_sensors) ? tile.waste_sensors : [];
+        if (tile.waste_sensors.length >= MAX_WASTE_SENSORS) return;
+        const entityId = btn.dataset.entityId || "";
+        if (!entityId || tile.waste_sensors.some((s) => s?.entity_id === entityId)) return;
+        const label = (btn.dataset.label || "").trim() || null;
+        const preset = this._guessWasteBinPreset(`${entityId} ${label || ""}`);
+        tile.waste_sensors.push({
+          entity_id: entityId,
+          label,
+          color_hex: preset.color,
+          icon: preset.icon,
+        });
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-waste-del]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.wasteDel)];
+        if (!Array.isArray(tile.waste_sensors)) return;
+        tile.waste_sensors.splice(Number(btn.dataset.sidx), 1);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-waste-field]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const sensor = tile?.waste_sensors?.[Number(el.dataset.sidx)];
+        if (!sensor) return;
+        const f = el.dataset.wasteField;
+        const val = el.value.trim();
+        if (val === "" && (f === "label" || f === "color_hex" || f === "icon")) {
+          sensor[f] = null;
+        } else {
+          sensor[f] = val;
+        }
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-waste-color-picker]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(el.dataset.tidx)];
+        const sensor = tile?.waste_sensors?.[Number(el.dataset.sidx)];
+        if (!sensor) return;
+        sensor.color_hex = el.value.toUpperCase();
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-waste-preset-color]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const page = this._selectedPage();
+        if (!page) return;
+        const tile = page.tiles[Number(btn.dataset.tidx)];
+        const sensor = tile?.waste_sensors?.[Number(btn.dataset.sidx)];
+        if (!sensor) return;
+        sensor.color_hex = btn.dataset.wastePresetColor;
+        if (!sensor.icon && btn.dataset.wastePresetIcon) {
+          sensor.icon = btn.dataset.wastePresetIcon;
+        }
         this._markDirty();
       })
     );

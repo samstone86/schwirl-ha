@@ -8,11 +8,18 @@ from typing import Any
 from .const import (
     ENTITY_ID_REGEX,
     HEX_COLOR_REGEX,
+    MAX_CALENDAR_DAYS_AHEAD,
+    MAX_CALENDAR_PREVIEW_EVENTS,
+    MAX_CALENDAR_SOURCES,
     MAX_INTERCOM_ICE_SERVERS,
     MAX_MEDIA_QUICK_PRESETS,
     MAX_RECOMMENDED_COMPACT_TILES,
     MAX_RECOMMENDED_EXPANDED_TILES,
+    MAX_WASTE_SENSORS,
+    MIN_CALENDAR_DAYS_AHEAD,
+    MIN_CALENDAR_PREVIEW_EVENTS,
     SCHEMA_VERSION,
+    VALID_CALENDAR_KINDS,
     VALID_FORM_FACTORS,
     VALID_ICE_URL_PREFIXES,
     VALID_IDLE_STRATEGIES,
@@ -55,6 +62,8 @@ VALIDATION_ERROR_CODES = frozenset(
         "intercom_target_required",
         "group_members_not_list",
         "invalid_media_player_entity",
+        "invalid_calendar_entity",
+        "invalid_sensor_entity",
     }
 )
 
@@ -939,6 +948,8 @@ def _validate_tiles(
                     path=f"{prefix}.target_device_id",
                     message=f"{prefix}.target_device_id is required when action is 'call'.",
                 )
+        elif tile_type == "calendar":
+            _validate_calendar_tile_extras(tile, prefix, collector, referenced)
 
 
 def _validate_media_tile_extras(
@@ -1065,4 +1076,223 @@ def _validate_media_tile_extras(
                         code="must_be_string",
                         path=f"{p_prefix}.icon",
                         message=f"{p_prefix}.icon must be a string.",
+                    )
+
+
+def _validate_calendar_tile_extras(
+    tile: dict[str, Any],
+    prefix: str,
+    collector: _ValidationCollector,
+    referenced: set[str],
+) -> None:
+    icon = tile.get("icon")
+    if icon is not None and not isinstance(icon, str):
+        collector.add_error(
+            code="must_be_string_or_null",
+            path=f"{prefix}.icon",
+            message=f"{prefix}.icon must be a string or null.",
+        )
+
+    days_ahead = tile.get("days_ahead", 14)
+    if (
+        not isinstance(days_ahead, int)
+        or isinstance(days_ahead, bool)
+        or not MIN_CALENDAR_DAYS_AHEAD <= days_ahead <= MAX_CALENDAR_DAYS_AHEAD
+    ):
+        collector.add_error(
+            code="int_range",
+            path=f"{prefix}.days_ahead",
+            params={"min": MIN_CALENDAR_DAYS_AHEAD, "max": MAX_CALENDAR_DAYS_AHEAD},
+            message=(
+                f"{prefix}.days_ahead must be an integer between "
+                f"{MIN_CALENDAR_DAYS_AHEAD} and {MAX_CALENDAR_DAYS_AHEAD}."
+            ),
+        )
+
+    max_preview = tile.get("max_preview_events", 4)
+    if (
+        not isinstance(max_preview, int)
+        or isinstance(max_preview, bool)
+        or not MIN_CALENDAR_PREVIEW_EVENTS <= max_preview <= MAX_CALENDAR_PREVIEW_EVENTS
+    ):
+        collector.add_error(
+            code="int_range",
+            path=f"{prefix}.max_preview_events",
+            params={
+                "min": MIN_CALENDAR_PREVIEW_EVENTS,
+                "max": MAX_CALENDAR_PREVIEW_EVENTS,
+            },
+            message=(
+                f"{prefix}.max_preview_events must be an integer between "
+                f"{MIN_CALENDAR_PREVIEW_EVENTS} and {MAX_CALENDAR_PREVIEW_EVENTS}."
+            ),
+        )
+
+    if "show_waste_banner" in tile and not isinstance(tile["show_waste_banner"], bool):
+        collector.add_error(
+            code="must_be_boolean",
+            path=f"{prefix}.show_waste_banner",
+            message=f"{prefix}.show_waste_banner must be a boolean.",
+        )
+
+    if "calendars" in tile:
+        calendars = tile["calendars"]
+        if not isinstance(calendars, list):
+            collector.add_error(
+                code="must_be_list",
+                path=f"{prefix}.calendars",
+                message=f"{prefix}.calendars must be a list.",
+            )
+        else:
+            if len(calendars) > MAX_CALENDAR_SOURCES:
+                collector.add_error(
+                    code="max_items_exceeded",
+                    path=f"{prefix}.calendars",
+                    params={"max": MAX_CALENDAR_SOURCES, "actual": len(calendars)},
+                    message=(
+                        f"{prefix}.calendars cannot exceed {MAX_CALENDAR_SOURCES} items "
+                        f"(got {len(calendars)})."
+                    ),
+                )
+            seen_calendar_ids: set[str] = set()
+            for c_idx, cal in enumerate(calendars):
+                c_prefix = f"{prefix}.calendars[{c_idx}]"
+                if not isinstance(cal, dict):
+                    collector.add_error(
+                        code="must_be_object",
+                        path=c_prefix,
+                        message=f"{c_prefix} must be an object.",
+                    )
+                    continue
+
+                entity_id = cal.get("entity_id")
+                if not is_valid_entity_id(entity_id) or not entity_id.strip().startswith("calendar."):
+                    collector.add_error(
+                        code="invalid_calendar_entity",
+                        path=f"{c_prefix}.entity_id",
+                        params={"value": entity_id},
+                        message=(
+                            f"{c_prefix}.entity_id: expected valid calendar.* entity_id, "
+                            f"got '{entity_id}'."
+                        ),
+                    )
+                else:
+                    trimmed_id = entity_id.strip()
+                    if trimmed_id in seen_calendar_ids:
+                        collector.add_error(
+                            code="duplicate_value",
+                            path=f"{c_prefix}.entity_id",
+                            params={"value": trimmed_id},
+                            message=f"{c_prefix}.entity_id '{trimmed_id}' is duplicated.",
+                        )
+                    else:
+                        seen_calendar_ids.add(trimmed_id)
+                        referenced.add(trimmed_id)
+
+                c_label = cal.get("label")
+                if c_label is not None and not isinstance(c_label, str):
+                    collector.add_error(
+                        code="must_be_string_or_null",
+                        path=f"{c_prefix}.label",
+                        message=f"{c_prefix}.label must be a string or null.",
+                    )
+
+                color = cal.get("color_hex")
+                if color is not None and color != "":
+                    if not isinstance(color, str) or not HEX_COLOR_REGEX.match(color):
+                        collector.add_error(
+                            code="invalid_hex_color",
+                            path=f"{c_prefix}.color_hex",
+                            params={"value": color},
+                            message=f"{c_prefix}.color_hex must match #RRGGBB, got '{color}'.",
+                        )
+
+                kind = cal.get("kind", "standard")
+                if not isinstance(kind, str) or kind not in VALID_CALENDAR_KINDS:
+                    allowed = sorted(VALID_CALENDAR_KINDS)
+                    collector.add_error(
+                        code="invalid_enum",
+                        path=f"{c_prefix}.kind",
+                        params={"allowed": ", ".join(allowed), "value": kind},
+                        message=f"{c_prefix}.kind must be one of {allowed}, got '{kind}'.",
+                    )
+
+    if "waste_sensors" in tile:
+        waste_sensors = tile["waste_sensors"]
+        if not isinstance(waste_sensors, list):
+            collector.add_error(
+                code="must_be_list",
+                path=f"{prefix}.waste_sensors",
+                message=f"{prefix}.waste_sensors must be a list.",
+            )
+        else:
+            if len(waste_sensors) > MAX_WASTE_SENSORS:
+                collector.add_error(
+                    code="max_items_exceeded",
+                    path=f"{prefix}.waste_sensors",
+                    params={"max": MAX_WASTE_SENSORS, "actual": len(waste_sensors)},
+                    message=(
+                        f"{prefix}.waste_sensors cannot exceed {MAX_WASTE_SENSORS} items "
+                        f"(got {len(waste_sensors)})."
+                    ),
+                )
+            seen_waste_ids: set[str] = set()
+            for s_idx, sensor in enumerate(waste_sensors):
+                s_prefix = f"{prefix}.waste_sensors[{s_idx}]"
+                if not isinstance(sensor, dict):
+                    collector.add_error(
+                        code="must_be_object",
+                        path=s_prefix,
+                        message=f"{s_prefix} must be an object.",
+                    )
+                    continue
+
+                entity_id = sensor.get("entity_id")
+                if not is_valid_entity_id(entity_id) or not entity_id.strip().startswith("sensor."):
+                    collector.add_error(
+                        code="invalid_sensor_entity",
+                        path=f"{s_prefix}.entity_id",
+                        params={"value": entity_id},
+                        message=(
+                            f"{s_prefix}.entity_id: expected valid sensor.* entity_id, "
+                            f"got '{entity_id}'."
+                        ),
+                    )
+                else:
+                    trimmed_id = entity_id.strip()
+                    if trimmed_id in seen_waste_ids:
+                        collector.add_error(
+                            code="duplicate_value",
+                            path=f"{s_prefix}.entity_id",
+                            params={"value": trimmed_id},
+                            message=f"{s_prefix}.entity_id '{trimmed_id}' is duplicated.",
+                        )
+                    else:
+                        seen_waste_ids.add(trimmed_id)
+                        referenced.add(trimmed_id)
+
+                s_label = sensor.get("label")
+                if s_label is not None and not isinstance(s_label, str):
+                    collector.add_error(
+                        code="must_be_string_or_null",
+                        path=f"{s_prefix}.label",
+                        message=f"{s_prefix}.label must be a string or null.",
+                    )
+
+                color = sensor.get("color_hex")
+                if color is not None and color != "":
+                    if not isinstance(color, str) or not HEX_COLOR_REGEX.match(color):
+                        collector.add_error(
+                            code="invalid_hex_color",
+                            path=f"{s_prefix}.color_hex",
+                            params={"value": color},
+                            message=f"{s_prefix}.color_hex must match #RRGGBB, got '{color}'.",
+                        )
+
+                s_icon = sensor.get("icon")
+                if s_icon is not None and not isinstance(s_icon, str):
+                    collector.add_error(
+                        code="must_be_string_or_null",
+                        path=f"{s_prefix}.icon",
+                        message=f"{s_prefix}.icon must be a string or null.",
                     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -43,8 +44,117 @@ def _get_runtime(hass: HomeAssistant) -> dict[str, Any] | None:
     return next(iter(entries.values()))
 
 
+_CALENDAR_WASTE_RE = re.compile(
+    r"(?:waste|abfall|muell|müll|tonne|recycling|garbage|(?:^|[^a-z])bins?(?:$|[^a-z]))",
+    re.IGNORECASE,
+)
+_WASTE_SENSOR_NAME_RE = re.compile(
+    r"(?:waste|abfall|muell|müll|tonne|restmull|restmüll|biomull|biomüll|gelber|papier|recycling|garbage)",
+    re.IGNORECASE,
+)
+_ISO_DATE_KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 def _known_entity_ids(hass: HomeAssistant) -> set[str]:
     return {state.entity_id for state in hass.states.async_all()}
+
+
+def _extract_friendly_name(state_obj: Any, entity_id: str) -> str:
+    attrs = getattr(state_obj, "attributes", None)
+    if isinstance(attrs, dict):
+        friendly = attrs.get("friendly_name")
+        if isinstance(friendly, str) and friendly.strip():
+            return friendly.strip()
+    name = getattr(state_obj, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return entity_id
+
+
+def _parse_int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed and (trimmed.isdigit() or (trimmed.startswith("-") and trimmed[1:].isdigit())):
+            return int(trimmed)
+    return None
+
+
+def _extract_waste_next_date(attrs: dict[str, Any]) -> str | None:
+    for key in ("next_date", "date", "next_collection", "next_pickup"):
+        val = attrs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    iso_keys = [
+        key for key in attrs.keys() if isinstance(key, str) and _ISO_DATE_KEY_RE.match(key)
+    ]
+    if iso_keys:
+        return min(iso_keys)
+    return None
+
+
+def discover_calendar_entities(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Return all Home Assistant `calendar.*` entities with waste-calendar heuristic."""
+    results: list[dict[str, Any]] = []
+    for state_obj in hass.states.async_all():
+        entity_id = getattr(state_obj, "entity_id", "")
+        if not isinstance(entity_id, str) or not entity_id.startswith("calendar."):
+            continue
+        name = _extract_friendly_name(state_obj, entity_id)
+        is_waste = bool(_CALENDAR_WASTE_RE.search(f"{entity_id} {name}"))
+        results.append(
+            {
+                "entity_id": entity_id,
+                "name": name,
+                "is_waste_candidate": is_waste,
+            }
+        )
+    results.sort(key=lambda item: item["entity_id"])
+    return results
+
+
+def discover_waste_sensor_candidates(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Return `sensor.*` entities that resemble Waste Collection Schedule sensors."""
+    results: list[dict[str, Any]] = []
+    for state_obj in hass.states.async_all():
+        entity_id = getattr(state_obj, "entity_id", "")
+        if not isinstance(entity_id, str) or not entity_id.startswith("sensor."):
+            continue
+        attrs = getattr(state_obj, "attributes", None)
+        attr_dict = attrs if isinstance(attrs, dict) else {}
+        name = _extract_friendly_name(state_obj, entity_id)
+        has_waste_attr = any(
+            key in attr_dict and attr_dict[key] is not None
+            for key in ("daysTo", "days", "days_to", "types")
+        )
+        matches_name = bool(_WASTE_SENSOR_NAME_RE.search(f"{entity_id} {name}"))
+        if not (has_waste_attr or matches_name):
+            continue
+
+        raw_days = (
+            attr_dict.get("daysTo")
+            if "daysTo" in attr_dict
+            else attr_dict.get("days")
+            if "days" in attr_dict
+            else attr_dict.get("days_to")
+        )
+        raw_state = getattr(state_obj, "state", None)
+        results.append(
+            {
+                "entity_id": entity_id,
+                "name": name,
+                "state": "" if raw_state is None else str(raw_state),
+                "days_to": _parse_int_or_none(raw_days),
+                "next_date": _extract_waste_next_date(attr_dict),
+            }
+        )
+    results.sort(key=lambda item: item["entity_id"])
+    return results
 
 
 @websocket_api.websocket_command({vol.Required("type"): "schwirl/config/get"})
@@ -74,6 +184,8 @@ def ws_config_get(
             "validation": report.as_dict(),
             "presence": presence.snapshot_all(),
             "music_assistant_entries": get_active_music_assistant_entries(hass),
+            "calendar_entities": discover_calendar_entities(hass),
+            "waste_sensor_candidates": discover_waste_sensor_candidates(hass),
         },
     )
 
