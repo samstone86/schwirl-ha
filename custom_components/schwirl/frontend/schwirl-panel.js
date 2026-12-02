@@ -66,6 +66,15 @@ class SchwirlConfigPanel extends HTMLElement {
     };
     this._presence = {};
     this._haUsers = [];
+    this._kioskDevices = [];
+    this._kioskDeviceBusy = {};
+    this._kioskDeviceErrors = {};
+    this._kioskRenameEditing = {};
+    this._kioskPairInputs = {};
+    this._kioskPairBusy = {};
+    this._kioskPairErrors = {};
+    this._kioskActivePairings = {};
+    this._kioskPairTimer = null;
     this._hasGlobalPin = false;
     this._profileHasPinByDevice = {};
     this._globalPinInput = "";
@@ -97,7 +106,7 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _versionLabel() {
-    const raw = this._integrationVersion || this._panel?.config?.version || "0.6.1";
+    const raw = this._integrationVersion || this._panel?.config?.version || "0.7.0";
     return raw.startsWith("v") ? raw : `v${raw}`;
   }
 
@@ -176,7 +185,14 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    this._syncPairingTimer();
     this._render();
+  }
+
+  disconnectedCallback() {
+    this._stopPairingTimer();
+    clearTimeout(this._toastTimer);
+    this._toastTimer = null;
   }
 
   async _loadFromBackend() {
@@ -184,9 +200,10 @@ class SchwirlConfigPanel extends HTMLElement {
     this._loading = true;
     this._render();
     try {
-      const [result, usersResult] = await Promise.all([
+      const [result, usersResult, kioskResult] = await Promise.all([
         this._hass.callWS({ type: "schwirl/config/get" }),
         this._hass.callWS({ type: "schwirl/users/list" }).catch(() => ({ users: [] })),
+        this._hass.callWS({ type: "schwirl/kiosk/devices/list" }).catch(() => ({ devices: [] })),
       ]);
       if (result.integration_version) {
         this._integrationVersion = String(result.integration_version);
@@ -205,6 +222,7 @@ class SchwirlConfigPanel extends HTMLElement {
       };
       this._presence = result.presence || {};
       this._haUsers = Array.isArray(usersResult?.users) ? usersResult.users : [];
+      this._kioskDevices = Array.isArray(kioskResult?.devices) ? kioskResult.devices : [];
       this._musicAssistantEntries = Array.isArray(result.music_assistant_entries)
         ? result.music_assistant_entries
         : [];
@@ -464,8 +482,7 @@ class SchwirlConfigPanel extends HTMLElement {
     }
   }
 
-  async _copyKioskUrl(deviceId) {
-    const path = `/schwirl_panel/app/index.html?device_id=${encodeURIComponent(deviceId || "")}&lock=1`;
+  async _copyUrlToClipboard(path, successKey, failKey) {
     const origin =
       typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
         ? window.location.origin
@@ -474,7 +491,7 @@ class SchwirlConfigPanel extends HTMLElement {
     try {
       if (navigator?.clipboard?.writeText) {
         await navigator.clipboard.writeText(fullUrl);
-        this._showToast(this._t("toast.kiosk_url_copied"));
+        this._showToast(this._t(successKey));
         return;
       }
       const textarea = document.createElement("textarea");
@@ -487,12 +504,219 @@ class SchwirlConfigPanel extends HTMLElement {
       const copied = document.execCommand("copy");
       document.body.removeChild(textarea);
       if (copied) {
-        this._showToast(this._t("toast.kiosk_url_copied"));
+        this._showToast(this._t(successKey));
       } else {
-        this._showToast(this._t("toast.kiosk_url_copy_failed"), true);
+        this._showToast(this._t(failKey), true);
       }
     } catch (_err) {
-      this._showToast(this._t("toast.kiosk_url_copy_failed"), true);
+      this._showToast(this._t(failKey), true);
+    }
+  }
+
+  async _copyKioskUrl(deviceId) {
+    const path = `/schwirl_panel/app/index.html?device_id=${encodeURIComponent(deviceId || "")}&lock=1`;
+    await this._copyUrlToClipboard(path, "toast.kiosk_url_copied", "toast.kiosk_url_copy_failed");
+  }
+
+  async _copyPairingUrl(deviceId) {
+    const pairing = this._kioskActivePairings[deviceId];
+    if (!pairing?.code) return;
+    const path = pairing.pairUrl || `/schwirl_panel/app/index.html?pair=${encodeURIComponent(pairing.code)}`;
+    await this._copyUrlToClipboard(
+      path,
+      "toast.kiosk_pair_url_copied",
+      "toast.kiosk_pair_url_copy_failed"
+    );
+  }
+
+  async _refreshKioskDevices() {
+    if (!this._hass) return;
+    try {
+      const res = await this._hass.callWS({ type: "schwirl/kiosk/devices/list" });
+      this._kioskDevices = Array.isArray(res?.devices) ? res.devices : [];
+    } catch (_err) {
+      // Keep existing device list on transient refresh failure.
+    }
+  }
+
+  _stopPairingTimer() {
+    if (this._kioskPairTimer !== null) {
+      clearInterval(this._kioskPairTimer);
+      this._kioskPairTimer = null;
+    }
+  }
+
+  _getPairingRemainingSeconds(pairing) {
+    if (!pairing || typeof pairing.expiresAtMs !== "number" || Number.isNaN(pairing.expiresAtMs)) {
+      return 0;
+    }
+    return Math.max(0, Math.ceil((pairing.expiresAtMs - Date.now()) / 1000));
+  }
+
+  _formatCountdown(totalSeconds) {
+    const clamped = Math.max(0, Math.floor(totalSeconds));
+    const mins = Math.floor(clamped / 60);
+    const secs = clamped % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  _syncPairingTimer() {
+    const hasActive = Object.values(this._kioskActivePairings).some(
+      (p) => this._getPairingRemainingSeconds(p) > 0
+    );
+    if (!hasActive) {
+      this._stopPairingTimer();
+      return;
+    }
+    if (this._kioskPairTimer === null) {
+      this._kioskPairTimer = setInterval(() => this._updatePairingCountdowns(), 1000);
+    }
+  }
+
+  _updatePairingCountdowns() {
+    const r = this.shadowRoot;
+    let anyActive = false;
+    Object.values(this._kioskActivePairings).forEach((pairing) => {
+      if (this._getPairingRemainingSeconds(pairing) > 0) {
+        anyActive = true;
+      }
+    });
+    if (r) {
+      r.querySelectorAll("[data-kiosk-countdown]").forEach((el) => {
+        const devId = el.dataset.kioskCountdown || "";
+        const pairing = this._kioskActivePairings[devId];
+        if (!pairing) return;
+        const rem = this._getPairingRemainingSeconds(pairing);
+        if (rem > 0) {
+          el.classList.remove("error");
+          el.classList.add("warn");
+          el.textContent = this._t("profiles.kiosk.expires_in", {
+            time: this._formatCountdown(rem),
+          });
+        } else {
+          el.classList.remove("warn");
+          el.classList.add("error");
+          el.textContent = this._t("profiles.kiosk.expired");
+        }
+      });
+    }
+    if (!anyActive) {
+      this._stopPairingTimer();
+    }
+  }
+
+  _formatKioskLastSeen(isoOrNull) {
+    if (!isoOrNull) {
+      return this._t("profiles.kiosk.never_seen");
+    }
+    let formatted = String(isoOrNull);
+    try {
+      const d = new Date(isoOrNull);
+      if (!Number.isNaN(d.getTime())) {
+        formatted = d.toLocaleString(this._lang() === "de" ? "de-DE" : undefined);
+      }
+    } catch (_err) {
+      // Fallback to raw timestamp string.
+    }
+    return this._t("profiles.kiosk.last_seen", { timestamp: formatted });
+  }
+
+  async _createKioskPairing(profile) {
+    if (!this._hass || !profile) return;
+    const devId = String(profile.device_id || "").trim();
+    if (!devId) {
+      const errMsg = this._t("profiles.kiosk.error_missing_device");
+      this._kioskPairErrors[""] = errMsg;
+      this._showToast(errMsg, true);
+      this._render();
+      return;
+    }
+    const rawName = String(this._kioskPairInputs[devId] || "").trim();
+    const resolvedName = rawName || `${profile.display_name || devId} Display`;
+
+    this._kioskPairBusy[devId] = true;
+    this._kioskPairErrors[devId] = "";
+    this._render();
+
+    try {
+      const res = await this._hass.callWS({
+        type: "schwirl/kiosk/pairing/create",
+        device_id: devId,
+        name: resolvedName,
+      });
+      const parsedMs = res?.expires_at ? Date.parse(res.expires_at) : NaN;
+      const expiresAtMs = Number.isNaN(parsedMs) ? Date.now() + 600_000 : parsedMs;
+      const code = String(res?.code || "");
+      this._kioskActivePairings[devId] = {
+        code,
+        expiresAt: res?.expires_at || "",
+        expiresAtMs,
+        pairUrl: res?.pair_url || `/schwirl_panel/app/index.html?pair=${encodeURIComponent(code)}`,
+        name: resolvedName,
+      };
+      this._kioskPairInputs[devId] = "";
+      this._syncPairingTimer();
+      this._showToast(this._t("toast.kiosk_code_created", { deviceId: devId }));
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      this._kioskPairErrors[devId] = errMsg;
+      this._showToast(this._t("toast.kiosk_pair_failed", { error: errMsg }), true);
+    } finally {
+      this._kioskPairBusy[devId] = false;
+      this._render();
+    }
+  }
+
+  async _renameKioskDevice(kioskId, rawName) {
+    if (!this._hass || !kioskId) return;
+    const trimmed = String(rawName || "").trim();
+    if (!trimmed) {
+      this._kioskDeviceErrors[kioskId] = this._t("profiles.kiosk.error_name_required");
+      this._render();
+      return;
+    }
+    this._kioskDeviceBusy[kioskId] = true;
+    this._kioskDeviceErrors[kioskId] = "";
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "schwirl/kiosk/devices/rename",
+        kiosk_id: kioskId,
+        name: trimmed,
+      });
+      delete this._kioskRenameEditing[kioskId];
+      await this._refreshKioskDevices();
+      this._showToast(this._t("toast.kiosk_renamed", { name: trimmed }));
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      this._kioskDeviceErrors[kioskId] = errMsg;
+      this._showToast(this._t("toast.kiosk_rename_failed", { error: errMsg }), true);
+    } finally {
+      this._kioskDeviceBusy[kioskId] = false;
+      this._render();
+    }
+  }
+
+  async _revokeKioskDevice(kioskId, displayName) {
+    if (!this._hass || !kioskId) return;
+    this._kioskDeviceBusy[kioskId] = true;
+    this._kioskDeviceErrors[kioskId] = "";
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "schwirl/kiosk/devices/revoke",
+        kiosk_id: kioskId,
+      });
+      delete this._kioskRenameEditing[kioskId];
+      await this._refreshKioskDevices();
+      this._showToast(this._t("toast.kiosk_revoked", { name: displayName || kioskId }));
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      this._kioskDeviceErrors[kioskId] = errMsg;
+      this._showToast(this._t("toast.kiosk_revoke_failed", { error: errMsg }), true);
+    } finally {
+      this._kioskDeviceBusy[kioskId] = false;
+      this._render();
     }
   }
 
@@ -905,6 +1129,49 @@ class SchwirlConfigPanel extends HTMLElement {
         .kiosk-url-code {
           word-break: break-all;
         }
+        .kiosk-device-list {
+          display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px;
+        }
+        .kiosk-device-row {
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: 10px; padding: 8px 10px;
+          background: rgba(0,0,0,0.16);
+        }
+        .kiosk-device-top {
+          display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+        }
+        .kiosk-device-info {
+          display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
+        }
+        .kiosk-status-dot {
+          width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+          display: inline-block;
+        }
+        .kiosk-status-dot.online {
+          background: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.18);
+        }
+        .kiosk-status-dot.offline {
+          background: #94a3b8;
+        }
+        .kiosk-device-meta {
+          font-size: 11.5px; color: var(--secondary-text-color, #9aa4b2);
+        }
+        .kiosk-pair-card {
+          margin-top: 10px; padding: 12px; border-radius: 12px;
+          border: 1px solid rgba(233,169,75,0.45);
+          background: rgba(233,169,75,0.08);
+        }
+        .kiosk-pair-code {
+          display: inline-block; padding: 6px 12px; border-radius: 10px;
+          font-size: 18px; font-weight: 800; letter-spacing: 0.14em;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          background: var(--primary-background-color, #111417);
+          color: var(--schwirl-accent);
+          border: 1px solid rgba(233,169,75,0.45);
+        }
+        .kiosk-countdown {
+          font-variant-numeric: tabular-nums;
+        }
       </style>
 
       ${renderEntityDatalist("dl-all", this._hass, null)}
@@ -1128,6 +1395,130 @@ class SchwirlConfigPanel extends HTMLElement {
     `;
   }
 
+  _renderProfileKioskDisplaysSection(p, idx) {
+    const devId = p.device_id || "";
+    const devices = (this._kioskDevices || []).filter(
+      (d) => d && d.profile_device_id === devId
+    );
+    const pairInputVal = this._kioskPairInputs[devId] || "";
+    const pairBusy = Boolean(this._kioskPairBusy[devId]);
+    const pairError = this._kioskPairErrors[devId] || "";
+    const activePairing = this._kioskActivePairings[devId] || null;
+
+    const deviceRowsHtml = devices.length
+      ? `<div class="kiosk-device-list">
+          ${devices
+            .map((device) => {
+              const kid = String(device.id || "");
+              const dName = String(device.name || kid);
+              const isOnline = Boolean(device.online);
+              const busy = Boolean(this._kioskDeviceBusy[kid]);
+              const isEditing = Object.prototype.hasOwnProperty.call(
+                this._kioskRenameEditing,
+                kid
+              );
+              const editVal = isEditing ? this._kioskRenameEditing[kid] : dName;
+              const devErr = this._kioskDeviceErrors[kid] || "";
+
+              return `
+                <div class="kiosk-device-row">
+                  <div class="kiosk-device-top">
+                    <div class="kiosk-device-info">
+                      <span class="kiosk-status-dot ${isOnline ? "online" : "offline"}" title="${escapeHtml(
+                        this._t(isOnline ? "presence.online" : "presence.offline")
+                      )}"></span>
+                      ${
+                        isEditing
+                          ? `<input
+                               type="text"
+                               style="min-width: 150px; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--divider-color, rgba(255,255,255,0.16)); background: var(--primary-background-color, #111417); color: var(--primary-text-color, #f8fafc); font-size: 12.5px;"
+                               data-kiosk-rename-input="${escapeHtml(kid)}"
+                               value="${escapeHtml(editVal)}"
+                               placeholder="${escapeHtml(this._t("profiles.kiosk.rename_placeholder"))}"
+                               ${busy ? "disabled" : ""}
+                             />`
+                          : `<strong>${escapeHtml(dName)}</strong>
+                             <span class="badge ${isOnline ? "online" : "offline"}">
+                               ${escapeHtml(this._t(isOnline ? "presence.online" : "presence.offline"))}
+                             </span>
+                             <span class="kiosk-device-meta">${escapeHtml(
+                               this._formatKioskLastSeen(device.last_seen_at)
+                             )}</span>`
+                      }
+                    </div>
+                    <div class="row">
+                      ${
+                        isEditing
+                          ? `<button type="button" class="btn sm primary" data-kiosk-rename-save="${escapeHtml(kid)}" ${busy ? "disabled" : ""}>${escapeHtml(this._t("profiles.kiosk.btn_save_name"))}</button>
+                             <button type="button" class="btn sm" data-kiosk-rename-cancel="${escapeHtml(kid)}" ${busy ? "disabled" : ""}>${escapeHtml(this._t("profiles.kiosk.btn_cancel"))}</button>`
+                          : `<button type="button" class="btn sm" data-kiosk-rename-start="${escapeHtml(kid)}" data-kiosk-name="${escapeHtml(dName)}" ${busy ? "disabled" : ""}>${escapeHtml(this._t("profiles.kiosk.btn_rename"))}</button>
+                             <button type="button" class="btn sm danger" data-kiosk-revoke="${escapeHtml(kid)}" data-kiosk-name="${escapeHtml(dName)}" ${busy ? "disabled" : ""}>${escapeHtml(this._t("profiles.kiosk.btn_revoke"))}</button>`
+                      }
+                    </div>
+                  </div>
+                  ${devErr ? `<p class="inline-error">${escapeHtml(devErr)}</p>` : ""}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : `<p class="hint" style="margin: 0 0 10px;">${escapeHtml(this._t("profiles.kiosk.empty"))}</p>`;
+
+    let activePairHtml = "";
+    if (activePairing && activePairing.code) {
+      const rem = this._getPairingRemainingSeconds(activePairing);
+      const countdownText =
+        rem > 0
+          ? this._t("profiles.kiosk.expires_in", { time: this._formatCountdown(rem) })
+          : this._t("profiles.kiosk.expired");
+      activePairHtml = `
+        <div class="kiosk-pair-card">
+          <div class="tile-head" style="margin-bottom: 8px;">
+            <strong style="font-size: 12.5px;">${escapeHtml(this._t("profiles.kiosk.code_label"))}</strong>
+            <span class="badge ${rem > 0 ? "warn" : "error"} kiosk-countdown" data-kiosk-countdown="${escapeHtml(devId)}">
+              ${escapeHtml(countdownText)}
+            </span>
+          </div>
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+            <code class="kiosk-pair-code">${escapeHtml(activePairing.code)}</code>
+            <div class="row">
+              <button type="button" class="btn sm primary" data-copy-pair-url="${escapeHtml(devId)}">${escapeHtml(this._t("profiles.kiosk.btn_copy_pair_url"))}</button>
+              <button type="button" class="btn sm" data-dismiss-pair-code="${escapeHtml(devId)}">${escapeHtml(this._t("profiles.kiosk.btn_dismiss_code"))}</button>
+            </div>
+          </div>
+          <code class="kiosk-url-code">${escapeHtml(activePairing.pairUrl)}</code>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="sub-section" style="margin-top: 12px;">
+        <h3>${escapeHtml(this._t("profiles.kiosk.heading"))}</h3>
+        <p class="hint" style="margin: 0 0 10px;">${escapeHtml(this._t("profiles.kiosk.hint"))}</p>
+        ${deviceRowsHtml}
+        <div class="field" style="margin-bottom: 0;">
+          <label>${escapeHtml(this._t("profiles.kiosk.pair_new_label"))}</label>
+          <div class="row">
+            <input
+              type="text"
+              style="flex: 1; min-width: 160px;"
+              data-kiosk-pair-input="${escapeHtml(devId)}"
+              data-idx="${idx}"
+              value="${escapeHtml(pairInputVal)}"
+              placeholder="${escapeHtml(this._t("profiles.kiosk.pair_name_placeholder"))}"
+              ${pairBusy ? "disabled" : ""}
+            />
+            <button type="button" class="btn sm primary" data-kiosk-pair-create="${idx}" ${pairBusy || !devId ? "disabled" : ""}>
+              ${escapeHtml(pairBusy ? this._t("profiles.kiosk.creating_code") : this._t("profiles.kiosk.btn_create_code"))}
+            </button>
+          </div>
+          ${pairError ? `<p class="inline-error">${escapeHtml(pairError)}</p>` : ""}
+        </div>
+        ${activePairHtml}
+      </div>
+    `;
+  }
+
   _renderProfilesTab() {
     const profiles = this._config.profiles || [];
     const cards = profiles
@@ -1180,6 +1571,7 @@ class SchwirlConfigPanel extends HTMLElement {
               </div>
             </div>
             ${this._renderProfileWebIsolationSection(p, idx)}
+            ${this._renderProfileKioskDisplaysSection(p, idx)}
             <p style="margin:10px 0 0; font-size:12px; color: var(--secondary-text-color, #9aa4b2);">
               ${escapeHtml(this._t("profiles.android_setup"))} <code>${escapeHtml(this._apiPath)}</code> • ${escapeHtml(this._t("profiles.device_id_label"))} <code>${escapeHtml(p.device_id)}</code>
               ${pres.last_seen ? ` • ${escapeHtml(this._t("presence.last_seen", { timestamp: pres.last_seen }))}` : ""}
@@ -2312,6 +2704,91 @@ class SchwirlConfigPanel extends HTMLElement {
     );
     r.querySelectorAll("[data-copy-kiosk-url]").forEach((btn) =>
       btn.addEventListener("click", () => this._copyKioskUrl(btn.dataset.copyKioskUrl || ""))
+    );
+
+    // Paired Kiosk Displays & Pairing events
+    r.querySelectorAll("[data-kiosk-pair-input]").forEach((el) => {
+      el.addEventListener("input", () => {
+        const devId = el.dataset.kioskPairInput || "";
+        this._kioskPairInputs[devId] = el.value;
+        if (this._kioskPairErrors[devId]) {
+          this._kioskPairErrors[devId] = "";
+        }
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const p = this._config.profiles[Number(el.dataset.idx)];
+          if (p) this._createKioskPairing(p);
+        }
+      });
+    });
+    r.querySelectorAll("[data-kiosk-pair-create]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const p = this._config.profiles[Number(btn.dataset.kioskPairCreate)];
+        if (p) this._createKioskPairing(p);
+      })
+    );
+    r.querySelectorAll("[data-copy-pair-url]").forEach((btn) =>
+      btn.addEventListener("click", () => this._copyPairingUrl(btn.dataset.copyPairUrl || ""))
+    );
+    r.querySelectorAll("[data-dismiss-pair-code]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const devId = btn.dataset.dismissPairCode || "";
+        delete this._kioskActivePairings[devId];
+        this._syncPairingTimer();
+        this._render();
+      })
+    );
+    r.querySelectorAll("[data-kiosk-rename-start]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const kid = btn.dataset.kioskRenameStart || "";
+        if (!kid) return;
+        this._kioskRenameEditing[kid] = btn.dataset.kioskName || "";
+        this._kioskDeviceErrors[kid] = "";
+        this._render();
+      })
+    );
+    r.querySelectorAll("[data-kiosk-rename-input]").forEach((el) => {
+      el.addEventListener("input", () => {
+        const kid = el.dataset.kioskRenameInput || "";
+        this._kioskRenameEditing[kid] = el.value;
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const kid = el.dataset.kioskRenameInput || "";
+          this._renameKioskDevice(kid, el.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          const kid = el.dataset.kioskRenameInput || "";
+          delete this._kioskRenameEditing[kid];
+          this._kioskDeviceErrors[kid] = "";
+          this._render();
+        }
+      });
+    });
+    r.querySelectorAll("[data-kiosk-rename-save]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const kid = btn.dataset.kioskRenameSave || "";
+        const val = this._kioskRenameEditing[kid] ?? "";
+        this._renameKioskDevice(kid, val);
+      })
+    );
+    r.querySelectorAll("[data-kiosk-rename-cancel]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const kid = btn.dataset.kioskRenameCancel || "";
+        delete this._kioskRenameEditing[kid];
+        this._kioskDeviceErrors[kid] = "";
+        this._render();
+      })
+    );
+    r.querySelectorAll("[data-kiosk-revoke]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const kid = btn.dataset.kioskRevoke || "";
+        const name = btn.dataset.kioskName || kid;
+        this._revokeKioskDevice(kid, name);
+      })
     );
 
     // Pages & tiles builder events

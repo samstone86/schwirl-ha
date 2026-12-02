@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
+### Added
+- **Paired Kiosk Device Registry (`kiosk_devices.py`):** Added `KioskDeviceRegistry` persisted in `.storage/schwirl.kiosk_devices` storing only SHA-256 `token_hash` values (constant-time `hmac.compare_digest` verification, zero plaintext tokens), in-memory single-use Crockford Base32 pairing codes (`XXXX-XXXX`, 10-minute TTL, max 5 pending), throttled `last_seen_at` tracking, and immediate revocation listeners.
+- **Isolated Kiosk HTTP Pairing & WebSocket Relay (`kiosk_api.py`, `websocket_api.py`):** Added `POST /api/schwirl/kiosk/pair` (with `process_wrong_login` and 10-failures / 5-minute `429` rate limiting) and `GET /api/schwirl/kiosk/ws` (`KioskSession` with 10s auth timeout, 64 KiB frame limit, 20 cmd/s token bucket, `4401` immediate revocation close, and `4404` profile removal close), plus admin WS commands (`schwirl/kiosk/pairing/create`, `schwirl/kiosk/devices/list`, `schwirl/kiosk/devices/rename`, `schwirl/kiosk/devices/revoke`).
+- **Non-Admin `Schwirl Kiosk` System User (`__init__.py`):** Automatically creates and manages a non-admin `"Schwirl Kiosk"` Home Assistant system user (`GROUP_ID_USER`), executing kiosk `call_service` actions under `Context(user_id=kiosk_user_id)` after `ScopePolicy` validation, filtering `bootstrap`, `get_states`, `subscribe`, `camera_stream`, and `kiosk_doorbell_ring`/`schwirl_alert` strictly to the bound profile, and cleaning up sessions/user/storage on unload or integration removal.
+- **Isolated Kiosk Client (`frontend/dashboard/kiosk-client.js`, `frontend/app/sw.js`):** Added `SchwirlKioskClient` with full `SchwirlHaClient` interface parity, `?pair=` & stored device token authentication, `4401`/`4404` revocation handling, unsigned `/api/...` path blocking, `requestCameraStream` parity on `SchwirlHaClient`, and updated the Service Worker cache to `schwirl-app-v0.7.0`.
+- **Pairing & Unpair Dashboard UI (`frontend/dashboard/*`):** Redesigned the standalone auth view around **Pair this display** (supporting `?pair=XXXX-XXXX` auto-pairing) alongside **Sign in with Home Assistant** (OAuth2), locked paired kiosk sessions to their bound profile with always-on heartbeat, and added PIN-protected **Unpair this display** in Settings with EN/DE translations (`dashboard-i18n.js`).
+- **Configurator Kiosk Displays Manager (`frontend/schwirl-panel.js`, `frontend/i18n.js`):** Added a **Kiosk Displays (Paired)** subsection to each profile card with live online/offline indicators, `last_seen_at`, inline Rename, instant Revoke, one-time pairing code creation with live 10:00 countdown timer, Pairing URL copy, clarified `enforce_entity_scope` help text, and `v0.7.0` fallback version bump.
+
+### Removed
+- **Long-Lived Access Token (LLAT) Web Login (`ha-client.js`, `modals.js`, `schwirl-dashboard.js`, `dashboard-i18n.js`, `README.md`):** Removed `saveLlat`, the LLAT login form/UI, and `auth.llat_*` translation keys from the web app, clearing any legacy stored LLAT entries on load.
+
 ## [0.6.1] - 2026-12-02
 
 ### Fixed

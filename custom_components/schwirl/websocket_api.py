@@ -18,6 +18,7 @@ from .const import (
     presence_entity_id_for_device,
 )
 from .http_api import get_active_music_assistant_entries
+from .kiosk_devices import KioskDeviceRegistry
 from .presence import SchwirlPresenceTracker
 from .scope_policy import build_profile_scope
 from .security import (
@@ -34,6 +35,11 @@ from .storage import SchwirlConfigStore, build_default_config
 from .validator import validate_config
 
 _PIN_RATE_LIMITER = PinRateLimiter()
+
+
+def get_pin_rate_limiter() -> PinRateLimiter:
+    """Return the shared PinRateLimiter instance used by HA WS and Kiosk WS."""
+    return _PIN_RATE_LIMITER
 
 
 def _accept_any(value: Any) -> Any:
@@ -57,6 +63,10 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_verify_pin)
     websocket_api.async_register_command(hass, ws_users_list)
     websocket_api.async_register_command(hass, ws_pin_set)
+    websocket_api.async_register_command(hass, ws_kiosk_pairing_create)
+    websocket_api.async_register_command(hass, ws_kiosk_devices_list)
+    websocket_api.async_register_command(hass, ws_kiosk_devices_revoke)
+    websocket_api.async_register_command(hass, ws_kiosk_devices_rename)
     hass.data[f"{DOMAIN}_ws_registered"] = True
 
 
@@ -745,3 +755,194 @@ async def ws_pin_set(
             "has_pin": target_has_pin if device_id is not None else has_global_pin,
         },
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/kiosk/pairing/create",
+        vol.Required("device_id"): str,
+        vol.Required("name"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_kiosk_pairing_create(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Create a short-lived single-use kiosk pairing code bound to a profile."""
+    runtime = _get_runtime(hass)
+    if runtime is None or "kiosk_registry" not in runtime:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    device_id = msg["device_id"].strip()
+    if not device_id:
+        connection.send_error(msg["id"], "invalid_format", "device_id must be a non-empty string.")
+        return
+
+    store: SchwirlConfigStore = runtime["store"]
+    matched_profile = next(
+        (
+            p
+            for p in store.config.get("profiles", [])
+            if isinstance(p, dict)
+            and isinstance(p.get("device_id"), str)
+            and p["device_id"].strip() == device_id
+        ),
+        None,
+    )
+    if matched_profile is None:
+        connection.send_error(
+            msg["id"],
+            "profile_not_found",
+            f"Profile '{device_id}' was not found.",
+        )
+        return
+
+    registry: KioskDeviceRegistry = runtime["kiosk_registry"]
+    ha_user = getattr(connection, "user", None)
+    created_by = (
+        str(getattr(ha_user, "id", "") or "").strip() or None
+        if ha_user is not None
+        else None
+    )
+    raw_name = msg.get("name", "")
+    clean_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else str(matched_profile.get("display_name") or device_id)
+    )
+
+    try:
+        code, expires_at = await registry.async_create_pairing(
+            device_id,
+            clean_name,
+            created_by=created_by,
+        )
+    except ValueError as err:
+        connection.send_error(msg["id"], "too_many_pending", str(err))
+        return
+
+    connection.send_result(
+        msg["id"],
+        {
+            "code": code,
+            "expires_at": expires_at,
+            "pair_url": f"/schwirl_panel/app/index.html?pair={code}",
+        },
+    )
+
+
+@websocket_api.websocket_command({vol.Required("type"): "schwirl/kiosk/devices/list"})
+@websocket_api.require_admin
+@callback
+def ws_kiosk_devices_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """List paired kiosk devices enriched with online status from SchwirlPresenceTracker."""
+    runtime = _get_runtime(hass)
+    if runtime is None or "kiosk_registry" not in runtime:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    registry: KioskDeviceRegistry = runtime["kiosk_registry"]
+    presence: SchwirlPresenceTracker = runtime["presence"]
+    devices: list[dict[str, Any]] = []
+    for dev in registry.list_devices():
+        profile_id = dev["profile_device_id"]
+        online = bool(presence.get_state(profile_id).is_online)
+        devices.append(
+            {
+                "id": dev["id"],
+                "name": dev["name"],
+                "profile_device_id": profile_id,
+                "online": online,
+                "last_seen_at": dev.get("last_seen_at"),
+                "created_at": dev["created_at"],
+            }
+        )
+    connection.send_result(msg["id"], {"devices": devices})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/kiosk/devices/revoke",
+        vol.Required("kiosk_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_kiosk_devices_revoke(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Revoke a paired kiosk device token and terminate any active WebSocket session."""
+    runtime = _get_runtime(hass)
+    if runtime is None or "kiosk_registry" not in runtime:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    kiosk_id = msg["kiosk_id"].strip()
+    if not kiosk_id:
+        connection.send_error(msg["id"], "invalid_format", "kiosk_id must be a non-empty string.")
+        return
+
+    registry: KioskDeviceRegistry = runtime["kiosk_registry"]
+    revoked = await registry.async_revoke(kiosk_id)
+    if not revoked:
+        connection.send_error(
+            msg["id"],
+            "not_found",
+            f"Kiosk device '{kiosk_id}' was not found.",
+        )
+        return
+
+    connection.send_result(msg["id"], {"revoked": True, "kiosk_id": kiosk_id})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/kiosk/devices/rename",
+        vol.Required("kiosk_id"): str,
+        vol.Required("name"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_kiosk_devices_rename(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Rename a paired kiosk device."""
+    runtime = _get_runtime(hass)
+    if runtime is None or "kiosk_registry" not in runtime:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    kiosk_id = msg["kiosk_id"].strip()
+    if not kiosk_id:
+        connection.send_error(msg["id"], "invalid_format", "kiosk_id must be a non-empty string.")
+        return
+
+    registry: KioskDeviceRegistry = runtime["kiosk_registry"]
+    try:
+        updated = await registry.async_rename(kiosk_id, msg["name"])
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_name", str(err))
+        return
+
+    if updated is None:
+        connection.send_error(
+            msg["id"],
+            "not_found",
+            f"Kiosk device '{kiosk_id}' was not found.",
+        )
+        return
+
+    connection.send_result(msg["id"], {"device": updated})

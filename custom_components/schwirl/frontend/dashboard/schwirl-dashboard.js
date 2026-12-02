@@ -9,6 +9,7 @@ import {
   resolveDashboardLanguage,
 } from "./dashboard-i18n.js";
 import { SchwirlHaClient } from "./ha-client.js";
+import { SchwirlKioskClient } from "./kiosk-client.js";
 import { renderIcon } from "./icons.js";
 import {
   bindModalEvents,
@@ -151,8 +152,10 @@ class SchwirlDashboardPanel extends HTMLElement {
     this._config = null;
     this._user = null;
     this._bootstrapUser = null;
+    this._kioskDevice = null;
     this._hasGlobalPin = false;
-    this._integrationVersion = "0.6.1";
+    this._activeProfileHasPin = false;
+    this._integrationVersion = "0.7.0";
     this._musicAssistantEntries = [];
     this._states = {};
     this._connectionStatus = "disconnected";
@@ -200,8 +203,9 @@ class SchwirlDashboardPanel extends HTMLElement {
     this._toastEl = null;
 
     this._authState = {
-      showLlat: false,
-      llatDraft: "",
+      pairCodeDraft: "",
+      pairNameDraft: "",
+      pairing: false,
       error: "",
       targetDeviceId: this._urlParams.deviceId || "",
     };
@@ -291,6 +295,37 @@ class SchwirlDashboardPanel extends HTMLElement {
     };
   }
 
+  _readPairingCodeFromUrl() {
+    if (typeof window === "undefined") return "";
+    const params = new URLSearchParams(window.location.search);
+    for (const [key, val] of params.entries()) {
+      if (key.toLowerCase() === "pair" && typeof val === "string" && val.trim()) {
+        return val.trim().toUpperCase();
+      }
+    }
+    return "";
+  }
+
+  _stripPairingParamsFromUrl() {
+    if (typeof window === "undefined" || !window.history?.replaceState) return;
+    try {
+      const url = new URL(window.location.href);
+      let changed = false;
+      for (const key of Array.from(url.searchParams.keys())) {
+        const lower = key.toLowerCase();
+        if (lower === "pair" || lower === "code") {
+          url.searchParams.delete(key);
+          changed = true;
+        }
+      }
+      if (changed) {
+        window.history.replaceState({}, document.title, url.toString());
+      }
+    } catch (_err) {
+      // Ignore history restriction errors inside sandboxed iframes.
+    }
+  }
+
   _syncLockToUrl() {
     if (typeof window === "undefined" || !window.history?.replaceState) return;
     try {
@@ -372,6 +407,22 @@ class SchwirlDashboardPanel extends HTMLElement {
     }
   }
 
+  _teardownClient() {
+    this._unsubs.forEach((u) => {
+      try {
+        u();
+      } catch (_err) {
+        // Ignore teardown errors.
+      }
+    });
+    this._unsubs = [];
+    try {
+      this._client?.destroy?.();
+    } catch (_err) {
+      // Ignore client destroy errors.
+    }
+  }
+
   disconnectedCallback() {
     if (this._rafId !== null) {
       if (typeof cancelAnimationFrame === "function") {
@@ -383,14 +434,7 @@ class SchwirlDashboardPanel extends HTMLElement {
     }
     this._pendingRender = { shell: false, modal: false, overlay: false, toast: false };
 
-    this._unsubs.forEach((u) => {
-      try {
-        u();
-      } catch (_err) {
-        // Ignore teardown errors.
-      }
-    });
-    this._unsubs = [];
+    this._teardownClient();
 
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
@@ -411,7 +455,6 @@ class SchwirlDashboardPanel extends HTMLElement {
     document.removeEventListener("keydown", this._boundKeydownHandler);
     window.removeEventListener("pointerup", this._boundPointerEndHandler);
     window.removeEventListener("pointercancel", this._boundPointerEndHandler);
-    this._client.destroy();
   }
 
   _rebuildRelevantEntityIds() {
@@ -555,6 +598,14 @@ class SchwirlDashboardPanel extends HTMLElement {
         })
       );
     }
+
+    if (typeof this._client.onRevoked === "function") {
+      this._unsubs.push(
+        this._client.onRevoked((info) => {
+          this._handleKioskRevoked(info);
+        })
+      );
+    }
   }
 
   _setupResizeObserver() {
@@ -645,6 +696,31 @@ class SchwirlDashboardPanel extends HTMLElement {
 
   async _bootStandalone() {
     this._booted = true;
+    const pairCode = this._readPairingCodeFromUrl();
+    if (pairCode) {
+      await this._pairAndConnect(pairCode, "");
+      return;
+    }
+
+    if (SchwirlKioskClient.hasStoredToken()) {
+      try {
+        await this._connectKioskClient();
+      } catch (err) {
+        if (this._client?.mode === "kiosk") {
+          this._loading = false;
+          this._loadError = err?.message || "Connection failed";
+          this._scheduleRender({ shell: true });
+        }
+      }
+      return;
+    }
+
+    if (this._client?.mode !== "ha") {
+      this._teardownClient();
+      this._client = new SchwirlHaClient();
+      this._attachClientListeners();
+    }
+
     this._loading = true;
     this._scheduleRender({ shell: true });
 
@@ -693,6 +769,165 @@ class SchwirlDashboardPanel extends HTMLElement {
     }
   }
 
+  async _pairAndConnect(code, clientName = "") {
+    const t = createTranslator(this._resolvedLang());
+    const normalizedCode = String(code || "").trim().toUpperCase();
+    const cleanedName = String(clientName || "").trim();
+
+    this._authState = {
+      ...this._authState,
+      pairing: true,
+      pairCodeDraft: normalizedCode,
+      pairNameDraft: cleanedName,
+      error: "",
+    };
+    this._connectionStatus = "auth_required";
+    this._loading = false;
+    this._scheduleRender({ shell: true });
+
+    let pairResult = null;
+    try {
+      pairResult = await SchwirlKioskClient.pair(normalizedCode, cleanedName);
+    } catch (err) {
+      const status = Number(err?.status || err?.code || 0);
+      const errMsg =
+        status === 429 || /429|rate.?limit/i.test(String(err?.message || ""))
+          ? t("auth.pair_error_rate_limited")
+          : status === 400 || status === 401 || status === 403 || status === 404
+            ? t("auth.pair_error_invalid")
+            : err?.message || t("auth.pair_error_invalid");
+      this._authState = {
+        ...this._authState,
+        pairing: false,
+        error: errMsg,
+      };
+      this._connectionStatus = "auth_error";
+      this._loading = false;
+      this._scheduleRender({ shell: true });
+      return;
+    }
+
+    this._stripPairingParamsFromUrl();
+    this._kioskDevice =
+      pairResult?.device || SchwirlKioskClient.getStoredPairing()?.device || null;
+    this._authState = {
+      ...this._authState,
+      pairing: false,
+      pairCodeDraft: "",
+      pairNameDraft: "",
+      error: "",
+    };
+
+    try {
+      await this._connectKioskClient();
+    } catch (err) {
+      if (this._client?.mode === "kiosk") {
+        this._loading = false;
+        this._loadError = err?.message || "Connection failed";
+        this._scheduleRender({ shell: true });
+      }
+    }
+  }
+
+  async _connectKioskClient() {
+    this._teardownClient();
+    this._client = new SchwirlKioskClient();
+    this._attachClientListeners();
+    this._kioskDevice =
+      this._kioskDevice || SchwirlKioskClient.getStoredPairing()?.device || null;
+
+    if (safeReadStorage(STORAGE_KEYS.wakeLock) === null) {
+      this._wakeLockEnabled = true;
+      this._acquireWakeLock();
+    }
+
+    this._loading = true;
+    this._connectionStatus = "connecting";
+    this._scheduleRender({ shell: true });
+
+    const connected = await this._client.connectStandalone();
+    if (!connected) {
+      if (this._client?.mode === "kiosk") {
+        this._loading = false;
+        this._scheduleRender({ shell: true });
+      }
+      return;
+    }
+
+    await this._loadBootstrap();
+  }
+
+  _resetSessionToAuth(errorMsg = "") {
+    clearInterval(this._heartbeatTimer);
+    this._heartbeatTimer = null;
+    clearInterval(this._calendarTimer);
+    this._calendarTimer = null;
+    clearInterval(this._cameraTimer);
+    this._cameraTimer = null;
+    clearInterval(this._pinLockoutTimer);
+    this._pinLockoutTimer = null;
+    clearTimeout(this._doorbellTimer);
+    this._doorbellTimer = null;
+    clearTimeout(this._sceneTimer);
+    this._sceneTimer = null;
+
+    this._teardownClient();
+    this._client = new SchwirlHaClient();
+    this._attachClientListeners();
+
+    this._config = null;
+    this._user = null;
+    this._bootstrapUser = null;
+    this._kioskDevice = null;
+    this._states = {};
+    this._alerts = [];
+    this._doorbell = null;
+    this._modal = null;
+    this._loadError = "";
+    this._loading = false;
+    this._hasGlobalPin = false;
+    this._activeProfileHasPin = false;
+    this._isLocked = false;
+    this._writeStoredKioskLock(false);
+    safeWriteStorage(STORAGE_KEYS.deviceId, null);
+    this._selectedDeviceId = this._urlParams.deviceId || "";
+    this._selectedPageId = "";
+    this._musicAssistantEntries = [];
+    this._calendarCache = {
+      events: [],
+      isLoading: false,
+      errorMessage: null,
+      lastUpdatedMs: 0,
+    };
+    this._rebuildRelevantEntityIds();
+
+    this._authState = {
+      pairCodeDraft: "",
+      pairNameDraft: "",
+      pairing: false,
+      error: errorMsg,
+      targetDeviceId: this._urlParams.deviceId || "",
+    };
+    this._connectionStatus = "auth_required";
+    this._scheduleRender({ shell: true, modal: true, overlay: true });
+  }
+
+  _handleKioskRevoked(_info) {
+    const t = createTranslator(this._resolvedLang());
+    this._resetSessionToAuth(t("toast.kiosk_revoked"));
+  }
+
+  _performKioskUnpair() {
+    const t = createTranslator(this._resolvedLang());
+    try {
+      this._client.logout();
+    } catch (_err) {
+      // Ignore logout cleanup errors.
+    }
+    this._resetSessionToAuth("");
+    this._showToast(t("toast.kiosk_unpaired"));
+  }
+
   async _loadBootstrap() {
     this._loading = true;
     this._loadError = "";
@@ -703,6 +938,16 @@ class SchwirlDashboardPanel extends HTMLElement {
       this._config = data?.config || null;
       this._bootstrapUser = data?.user || null;
       this._user = this._bootstrapUser;
+      if (data?.kiosk_device && typeof data.kiosk_device === "object") {
+        this._kioskDevice = data.kiosk_device;
+      } else if (data?.device && typeof data.device === "object") {
+        this._kioskDevice = data.device;
+      } else if (this._client?.mode === "kiosk") {
+        this._kioskDevice =
+          this._client.getDevice?.() ||
+          SchwirlKioskClient.getStoredPairing()?.device ||
+          this._kioskDevice;
+      }
       this._hasGlobalPin = Boolean(data?.has_global_pin);
       if (data?.integration_version) {
         this._integrationVersion = String(data.integration_version);
@@ -715,6 +960,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       this._rebuildRelevantEntityIds();
       this._loading = false;
       this._applyTheme();
+      this._startClockAndCameraTimers();
       this._configureHeartbeatTimer();
       this._scheduleRender({ shell: true, modal: Boolean(this._modal) });
       await this._refreshCalendars();
@@ -730,6 +976,7 @@ class SchwirlDashboardPanel extends HTMLElement {
     if (!profiles.length) {
       this._selectedDeviceId = "";
       this._selectedPageId = "";
+      this._activeProfileHasPin = false;
       return;
     }
 
@@ -742,6 +989,7 @@ class SchwirlDashboardPanel extends HTMLElement {
     const active = matchBySelected || matchByDefault || profiles[0];
 
     this._selectedDeviceId = active.device_id;
+    this._activeProfileHasPin = Boolean(active.has_pin);
     safeWriteStorage(STORAGE_KEYS.deviceId, active.device_id);
 
     const pages = Array.isArray(active.pages) ? active.pages : [];
@@ -792,7 +1040,8 @@ class SchwirlDashboardPanel extends HTMLElement {
   _configureHeartbeatTimer() {
     clearInterval(this._heartbeatTimer);
     this._heartbeatTimer = null;
-    if (!this._heartbeatEnabled) return;
+    const isKioskMode = this._client?.mode === "kiosk";
+    if (!isKioskMode && !this._heartbeatEnabled) return;
 
     const sendNow = () => {
       const profile = this._activeProfile();
@@ -1099,10 +1348,7 @@ class SchwirlDashboardPanel extends HTMLElement {
   async _fetchCameraHlsUrl(tile) {
     if (!tile?.entity_id) return;
     try {
-      const res = await this._client.callWS({
-        type: "camera/stream",
-        entity_id: tile.entity_id,
-      });
+      const res = await this._client.requestCameraStream(tile.entity_id);
       let resolvedUrl = res?.url ? this._client.getAuthUrl(res.url) : "";
       if (res?.url && !resolvedUrl && typeof this._client.signPath === "function") {
         resolvedUrl = await this._client.signPath(res.url);
@@ -1592,6 +1838,10 @@ class SchwirlDashboardPanel extends HTMLElement {
           return;
         }
         const after = this._modal?.afterUnlock;
+        if (after === "unpair") {
+          this._performKioskUnpair();
+          return;
+        }
         this._setKioskLocked(false);
         this._modal = after === "settings" ? { type: "settings" } : null;
         this._scheduleRender({ shell: true, modal: true });
@@ -1607,6 +1857,10 @@ class SchwirlDashboardPanel extends HTMLElement {
           const res = await this._client.verifyPin(pin, profile?.device_id || null);
           if (res?.valid) {
             const after = this._modal?.afterUnlock;
+            if (after === "unpair") {
+              this._performKioskUnpair();
+              return;
+            }
             this._setKioskLocked(false);
             this._modal = after === "settings" ? { type: "settings" } : null;
             this._scheduleRender({ shell: true, modal: true });
@@ -1615,6 +1869,10 @@ class SchwirlDashboardPanel extends HTMLElement {
           if (res?.configured === false) {
             if (this._bootstrapUser?.is_admin === true) {
               const after = this._modal?.afterUnlock;
+              if (after === "unpair") {
+                this._performKioskUnpair();
+                return;
+              }
               this._setKioskLocked(false);
               this._modal = after === "settings" ? { type: "settings" } : null;
               this._scheduleRender({ shell: true, modal: true });
@@ -1696,11 +1954,28 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._scheduleRender({ modal: true });
       },
       onSettingsLogout: () => {
-        this._closeModal();
-        this._client.logout();
-        this._config = null;
-        this._rebuildRelevantEntityIds();
-        this._scheduleRender({ shell: true, modal: true, overlay: true });
+        try {
+          this._client.logout();
+        } catch (_err) {
+          // Ignore logout cleanup errors.
+        }
+        this._resetSessionToAuth("");
+      },
+      onSettingsUnpair: () => {
+        if (this._activeProfileHasPin || this._hasGlobalPin) {
+          this._modal = {
+            type: "pin",
+            afterUnlock: "unpair",
+            pinBuffer: "",
+            error: "",
+            lockedSeconds: 0,
+            verifying: false,
+            noPinConfigured: false,
+          };
+          this._scheduleRender({ modal: true });
+          return;
+        }
+        this._performKioskUnpair();
       },
     };
   }
@@ -1716,7 +1991,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       this._configureHeartbeatTimer();
     }
     if (safeReadStorage(STORAGE_KEYS.wakeLock) === null) {
-      this._wakeLockEnabled = this._isLocked;
+      this._wakeLockEnabled = this._client?.mode === "kiosk" ? true : this._isLocked;
       if (this._wakeLockEnabled) {
         this._acquireWakeLock();
       } else {
@@ -1748,6 +2023,8 @@ class SchwirlDashboardPanel extends HTMLElement {
       isLocked: this._isLocked,
       isAdmin: Boolean(this._bootstrapUser?.is_admin),
       isStandalone: this._isStandalone,
+      isKioskMode: this._client?.mode === "kiosk",
+      kioskDevice: this._kioskDevice,
       hasGlobalPin: this._hasGlobalPin,
       themeOverride: this._themeOverride,
       langPref: this._langPref,
@@ -1925,6 +2202,8 @@ class SchwirlDashboardPanel extends HTMLElement {
     const profile = ctx.profile;
     const profiles = Array.isArray(this._config?.profiles) ? this._config.profiles : [];
     if (!profiles.length || !profile) {
+      const actionLabel =
+        this._client?.mode === "kiosk" ? t("settings.kiosk_unpair_btn") : t("settings.logout");
       return `
         <div class="auth-screen">
           <div class="empty-state">
@@ -1932,7 +2211,7 @@ class SchwirlDashboardPanel extends HTMLElement {
             <div class="tile__title">${escapeHtml(t("status.no_profiles"))}</div>
             ${
               this._isStandalone
-                ? `<button type="button" class="btn btn--outlined" data-shell-action="logout">${escapeHtml(t("settings.logout"))}</button>`
+                ? `<button type="button" class="btn btn--outlined" data-shell-action="logout">${escapeHtml(actionLabel)}</button>`
                 : ""
             }
           </div>
@@ -2119,10 +2398,16 @@ class SchwirlDashboardPanel extends HTMLElement {
               this._loadBootstrap();
             }
           } else if (act === "logout") {
-            this._client.logout();
-            this._config = null;
-            this._rebuildRelevantEntityIds();
-            this._scheduleRender({ shell: true, modal: true, overlay: true });
+            if (this._client?.mode === "kiosk") {
+              this._modalHandlers().onSettingsUnpair();
+            } else {
+              try {
+                this._client.logout();
+              } catch (_err) {
+                // Ignore logout cleanup errors.
+              }
+              this._resetSessionToAuth("");
+            }
           }
           return;
         }
@@ -2135,9 +2420,6 @@ class SchwirlDashboardPanel extends HTMLElement {
               deviceId: this._selectedDeviceId,
               lock: this._isLocked,
             });
-          } else if (act === "toggle-llat") {
-            this._authState = { ...this._authState, showLlat: !this._authState.showLlat };
-            this._scheduleRender({ shell: true });
           }
           return;
         }
@@ -2182,30 +2464,36 @@ class SchwirlDashboardPanel extends HTMLElement {
       });
 
       this._shellEl.addEventListener("input", (e) => {
-        if (e.target?.id === "schwirl-llat-input") {
-          this._authState.llatDraft = e.target.value;
+        if (e.target?.id === "schwirl-pair-code") {
+          this._authState.pairCodeDraft = e.target.value;
+        } else if (e.target?.id === "schwirl-pair-name") {
+          this._authState.pairNameDraft = e.target.value;
         }
       });
 
       this._shellEl.addEventListener("submit", async (e) => {
-        const form = e.target?.closest?.("[data-auth-form='llat']");
-        if (!form || !this._shellEl.contains(form)) return;
+        const form = e.target?.closest?.("[data-auth-form='pair']");
+        if (!form || !this._shellEl.contains(form) || this._authState.pairing) return;
         e.preventDefault();
         const t = createTranslator(this._resolvedLang());
-        const token = (this._shellEl.querySelector("#schwirl-llat-input")?.value || "").trim();
-        if (!token) {
-          this._authState = { ...this._authState, error: t("auth.error_invalid_token") };
+        const code = (
+          this._shellEl.querySelector("#schwirl-pair-code")?.value ||
+          this._authState.pairCodeDraft ||
+          ""
+        )
+          .trim()
+          .toUpperCase();
+        const name = (
+          this._shellEl.querySelector("#schwirl-pair-name")?.value ||
+          this._authState.pairNameDraft ||
+          ""
+        ).trim();
+        if (!code) {
+          this._authState = { ...this._authState, error: t("auth.pair_error_invalid") };
           this._scheduleRender({ shell: true });
           return;
         }
-        try {
-          this._client.saveLlat(token);
-          this._authState = { ...this._authState, error: "", llatDraft: "" };
-          await this._bootStandalone();
-        } catch (_err) {
-          this._authState = { ...this._authState, error: t("auth.error_invalid_token") };
-          this._scheduleRender({ shell: true });
-        }
+        await this._pairAndConnect(code, name);
       });
     }
 

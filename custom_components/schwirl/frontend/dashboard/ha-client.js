@@ -1,7 +1,7 @@
 /**
  * Unified Home Assistant transport client for Schwirl Dashboard:
  * - HA Sidebar Panel mode (delegates to `hass.connection`, `hass.callWS`, `hass.states`)
- * - Standalone PWA mode (HA OAuth2 IndieAuth + Long-Lived Access Token + WebSocket auto-reconnect)
+ * - Standalone PWA mode (HA OAuth2 IndieAuth + WebSocket auto-reconnect)
  */
 
 const PWA_AUTH_STORAGE_KEY = "schwirl_pwa_auth";
@@ -19,6 +19,8 @@ function generateRandomState() {
 
 export class SchwirlHaClient {
   constructor() {
+    this.mode = "ha";
+
     this._hass = null;
     this._subscribedHassConn = null;
     this._haUnsubs = [];
@@ -237,14 +239,30 @@ export class SchwirlHaClient {
     return () => this._connectionListeners.delete(cb);
   }
 
-  /* ---------------- Standalone Auth (OAuth2 IndieAuth + LLAT) ---------------- */
+  /**
+   * No-op revocation subscriber for interface parity with `SchwirlKioskClient`.
+   * @param {(info: { code: number, reason: string }) => void} _cb
+   * @returns {() => void}
+   */
+  onRevoked(_cb) {
+    return () => {};
+  }
+
+  /* ---------------- Standalone Auth (OAuth2 IndieAuth) ---------------- */
 
   _loadAuth() {
     try {
       const raw = window.localStorage.getItem(PWA_AUTH_STORAGE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : null;
+      if (!parsed || typeof parsed !== "object") {
+        return null;
+      }
+      if (parsed.type === "llat" || parsed.mode === "llat") {
+        this._clearAuth();
+        return null;
+      }
+      return parsed;
     } catch (_err) {
       return null;
     }
@@ -385,22 +403,6 @@ export class SchwirlHaClient {
     return { handled: true, ok: true, deviceId, lock };
   }
 
-  /**
-   * Persist a Long-Lived Access Token for standalone kiosk PWA mode.
-   * @param {string} token
-   */
-  saveLlat(token) {
-    const cleaned = String(token ?? "").trim();
-    if (!cleaned) {
-      throw new Error("Token must not be empty");
-    }
-    this._saveAuth({
-      mode: "llat",
-      access_token: cleaned,
-      ha_url: window.location.origin,
-    });
-  }
-
   async _refreshOAuthToken(auth) {
     if (!auth?.refresh_token) {
       this._clearAuth();
@@ -458,7 +460,6 @@ export class SchwirlHaClient {
       return null;
     }
     if (
-      auth.mode === "oauth" &&
       auth.refresh_token &&
       Number.isFinite(auth.expires_at) &&
       Date.now() >= auth.expires_at - TOKEN_REFRESH_MARGIN_MS
@@ -814,7 +815,7 @@ export class SchwirlHaClient {
     }
     const eventData = {
       device_id: deviceId,
-      app_version: "0.6.1-web",
+      app_version: "0.7.0-web",
       ...metadata,
     };
     try {
@@ -885,6 +886,18 @@ export class SchwirlHaClient {
     );
 
     return { eventsByEntity, failedSources };
+  }
+
+  /**
+   * Request an HLS camera stream URL via Home Assistant WebSocket (`camera/stream`).
+   * @param {string} entityId
+   * @returns {Promise<{ url?: string }>}
+   */
+  async requestCameraStream(entityId) {
+    return await this.callWS({
+      type: "camera/stream",
+      entity_id: entityId,
+    });
   }
 
   _toOriginUrl(normalizedPath) {

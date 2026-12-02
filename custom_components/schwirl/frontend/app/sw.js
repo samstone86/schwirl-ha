@@ -1,10 +1,11 @@
-const CACHE_NAME = "schwirl-app-v0.6.1";
+const CACHE_NAME = "schwirl-app-v0.7.0";
 const APP_SHELL_ASSETS = [
   "/schwirl_panel/app/index.html",
   "/schwirl_panel/app/manifest.webmanifest",
   "/schwirl_panel/app/icon.svg",
   "/schwirl_panel/dashboard/tokens.css",
   "/schwirl_panel/dashboard/icons.js",
+  "/schwirl_panel/dashboard/kiosk-client.js",
   "/schwirl_panel/dashboard/ha-client.js",
   "/schwirl_panel/dashboard/state-helpers.js",
   "/schwirl_panel/dashboard/dashboard-i18n.js",

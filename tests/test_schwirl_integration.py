@@ -127,10 +127,25 @@ def _install_ha_stubs() -> None:
             self._states: list = []
 
         def set_entity_ids(self, entity_ids: list[str]) -> None:
-            self._states = [types.SimpleNamespace(entity_id=eid) for eid in entity_ids]
+            self._states = [
+                types.SimpleNamespace(
+                    entity_id=eid,
+                    state="on",
+                    attributes={},
+                    last_changed=None,
+                    last_updated=None,
+                )
+                for eid in entity_ids
+            ]
 
         def set_states(self, states: list) -> None:
             self._states = list(states)
+
+        def get(self, entity_id: str):
+            for st in self._states:
+                if getattr(st, "entity_id", None) == entity_id:
+                    return st
+            return None
 
         def async_all(self) -> list:
             return list(self._states)
@@ -149,12 +164,47 @@ def _install_ha_stubs() -> None:
     class FakeAuth:
         def __init__(self) -> None:
             self._users: list = []
+            self._next_sys_id = 1
+            self.removed_user_ids: list[str] = []
 
         def set_users(self, users: list) -> None:
             self._users = list(users)
 
         async def async_get_users(self) -> list:
             return list(self._users)
+
+        async def async_get_user(self, user_id: str):
+            for user in self._users:
+                if getattr(user, "id", None) == user_id:
+                    return user
+            return None
+
+        async def async_create_system_user(
+            self,
+            name: str,
+            *,
+            group_ids: list[str] | None = None,
+            local_only: bool | None = None,
+        ):
+            uid = f"sys_user_{self._next_sys_id}"
+            self._next_sys_id += 1
+            groups = list(group_ids or [])
+            user = types.SimpleNamespace(
+                id=uid,
+                name=name,
+                is_admin=("system-admin" in groups),
+                is_active=True,
+                system_generated=True,
+                group_ids=groups,
+                local_only=local_only,
+            )
+            self._users.append(user)
+            return user
+
+        async def async_remove_user(self, user) -> None:
+            uid = getattr(user, "id", user)
+            self.removed_user_ids.append(uid)
+            self._users = [u for u in self._users if getattr(u, "id", None) != uid]
 
     class FakeHass:
         def __init__(self) -> None:
@@ -186,6 +236,9 @@ def _install_ha_stubs() -> None:
         async def async_save(self, data) -> None:
             self._hass._saved_stores[self._key] = data
 
+        async def async_remove(self) -> None:
+            self._hass._saved_stores.pop(self._key, None)
+
     def fake_async_call_later(hass, delay: int, action):
         entry = (delay, action)
         hass._scheduled_callbacks.append(entry)
@@ -195,6 +248,16 @@ def _install_ha_stubs() -> None:
                 hass._scheduled_callbacks.remove(entry)
 
         return _cancel
+
+    def fake_async_track_state_change_event(hass, entity_ids, action):
+        watched = set(entity_ids)
+
+        def _listener(event) -> None:
+            eid = (event.data or {}).get("entity_id")
+            if eid in watched:
+                action(event)
+
+        return hass.bus.async_listen("state_changed", _listener)
 
     class FakeHomeAssistantView:
         url = ""
@@ -214,10 +277,100 @@ def _install_ha_stubs() -> None:
             self.content_type = content_type
             self.headers = headers or {}
 
+    class FakeWSMsgType:
+        TEXT = 1
+        CLOSE = 8
+        CLOSING = 9
+        CLOSED = 10
+        ERROR = 256
+
+    class FakeWebSocketResponse:
+        def __init__(self, *, heartbeat: int = 30, max_msg_size: int = 65536) -> None:
+            self.heartbeat = heartbeat
+            self.max_msg_size = max_msg_size
+            self.prepared = False
+            self.closed = False
+            self.close_code: int | None = None
+            self.close_message: bytes = b""
+            self.sent: list[dict] = []
+            self.incoming: list = []
+
+        async def prepare(self, request) -> None:
+            self.prepared = True
+
+        async def send_json(self, data: dict) -> None:
+            self.sent.append(data)
+
+        async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+            self.closed = True
+            self.close_code = code
+            self.close_message = message
+            return True
+
+        def __aiter__(self):
+            self._iter_idx = 0
+            return self
+
+        async def __anext__(self):
+            if self._iter_idx >= len(self.incoming):
+                raise StopAsyncIteration
+            item = self.incoming[self._iter_idx]
+            self._iter_idx += 1
+            return item
+
+    def fake_json_response(
+        data,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> FakeResponse:
+        return FakeResponse(
+            status=status,
+            text=json.dumps(data),
+            content_type="application/json",
+            headers=headers,
+        )
+
+    class FakeContext:
+        def __init__(
+            self,
+            user_id: str | None = None,
+            parent_id: str | None = None,
+            id: str | None = None,
+        ) -> None:
+            self.user_id = user_id
+            self.parent_id = parent_id
+            self.id = id
+
+    class FakeHomeAssistantError(Exception):
+        pass
+
+    class FakeServiceNotFound(FakeHomeAssistantError):
+        pass
+
+    class FakeServiceValidationError(FakeHomeAssistantError):
+        pass
+
     ha_const = types.ModuleType("homeassistant.const")
     ha_config_entries = types.ModuleType("homeassistant.config_entries")
     ha_frontend = types.ModuleType("homeassistant.components.frontend")
     ha_panel_custom = types.ModuleType("homeassistant.components.panel_custom")
+    ha_auth = types.ModuleType("homeassistant.auth")
+    ha_auth_const = types.ModuleType("homeassistant.auth.const")
+    ha_exceptions = types.ModuleType("homeassistant.exceptions")
+    ha_http_ban = types.ModuleType("homeassistant.components.http.ban")
+    ha_camera = types.ModuleType("homeassistant.components.camera")
+
+    async def fake_process_wrong_login(request) -> None:
+        fake_process_wrong_login.calls.append(request)
+
+    fake_process_wrong_login.calls = []  # type: ignore[attr-defined]
+
+    async def fake_async_request_stream(hass, entity_id: str, fmt: str = "hls") -> str:
+        fake_async_request_stream.calls.append((entity_id, fmt))
+        return f"/api/hls/{entity_id.replace('.', '_')}/master_playlist.m3u8"
+
+    fake_async_request_stream.calls = []  # type: ignore[attr-defined]
 
     class FakePlatform:
         BINARY_SENSOR = "binary_sensor"
@@ -275,10 +428,16 @@ def _install_ha_stubs() -> None:
     ha_core.HomeAssistant = FakeHass
     ha_core.ServiceCall = types.SimpleNamespace
     ha_core.Event = types.SimpleNamespace
+    ha_core.Context = FakeContext
     ha_core.CALLBACK_TYPE = object
     ha_core.callback = lambda fn: fn
 
     ha_const.Platform = FakePlatform
+    ha_auth_const.GROUP_ID_USER = "system-users"
+    ha_auth.const = ha_auth_const
+    ha_exceptions.HomeAssistantError = FakeHomeAssistantError
+    ha_exceptions.ServiceNotFound = FakeServiceNotFound
+    ha_exceptions.ServiceValidationError = FakeServiceValidationError
     ha_config_entries.ConfigEntry = FakeConfigEntry
     ha_config_entries.ConfigFlow = FakeConfigFlow
     ha_config_entries.ConfigFlowResult = dict
@@ -286,8 +445,12 @@ def _install_ha_stubs() -> None:
 
     ha_storage.Store = FakeStore
     ha_event.async_call_later = fake_async_call_later
+    ha_event.async_track_state_change_event = fake_async_track_state_change_event
     ha_http.HomeAssistantView = FakeHomeAssistantView
     ha_http.StaticPathConfig = FakeStaticPathConfig
+    ha_http_ban.process_wrong_login = fake_process_wrong_login
+    ha_http.ban = ha_http_ban
+    ha_camera.async_request_stream = fake_async_request_stream
     ha_frontend.async_remove_panel = fake_async_remove_panel
     ha_panel_custom.async_register_panel = fake_async_register_panel
     ha_ws.ActiveConnection = object
@@ -298,19 +461,29 @@ def _install_ha_stubs() -> None:
     ha_components.websocket_api = ha_ws
     ha_components.frontend = ha_frontend
     ha_components.panel_custom = ha_panel_custom
+    ha_components.camera = ha_camera
     web_mod.Response = FakeResponse
     web_mod.Request = types.SimpleNamespace
+    web_mod.WebSocketResponse = FakeWebSocketResponse
+    web_mod.WSMsgType = FakeWSMsgType
+    web_mod.json_response = fake_json_response
     aiohttp_mod.web = web_mod
+    aiohttp_mod.WSMsgType = FakeWSMsgType
 
     sys.modules["homeassistant"] = ha
     sys.modules["homeassistant.core"] = ha_core
     sys.modules["homeassistant.const"] = ha_const
+    sys.modules["homeassistant.auth"] = ha_auth
+    sys.modules["homeassistant.auth.const"] = ha_auth_const
+    sys.modules["homeassistant.exceptions"] = ha_exceptions
     sys.modules["homeassistant.config_entries"] = ha_config_entries
     sys.modules["homeassistant.helpers"] = ha_helpers
     sys.modules["homeassistant.helpers.storage"] = ha_storage
     sys.modules["homeassistant.helpers.event"] = ha_event
     sys.modules["homeassistant.components"] = ha_components
     sys.modules["homeassistant.components.http"] = ha_http
+    sys.modules["homeassistant.components.http.ban"] = ha_http_ban
+    sys.modules["homeassistant.components.camera"] = ha_camera
     sys.modules["homeassistant.components.frontend"] = ha_frontend
     sys.modules["homeassistant.components.panel_custom"] = ha_panel_custom
     sys.modules["homeassistant.components.websocket_api"] = ha_ws
@@ -445,6 +618,8 @@ from custom_components.schwirl import (  # noqa: E402
     config_flow,
     const,
     http_api,
+    kiosk_api,
+    kiosk_devices,
     presence,
     scope_policy,
     security,
@@ -1374,7 +1549,7 @@ class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
             self.assertEqual([], conn.errors)
             self.assertEqual(1, len(conn.results))
             _, res = conn.results[0]
-            self.assertEqual("0.6.1", res["integration_version"])
+            self.assertEqual("0.7.0", res["integration_version"])
             self.assertEqual(const.INTEGRATION_VERSION, res["integration_version"])
             self.assertEqual([], res["calendar_entities"])
             self.assertEqual([], res["waste_sensor_candidates"])
@@ -1563,7 +1738,7 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(const.VERSION, manifest["version"])
         self.assertEqual(const.INTEGRATION_VERSION, manifest["version"])
-        self.assertEqual("0.6.1", manifest["version"])
+        self.assertEqual("0.7.0", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
 
@@ -2668,6 +2843,741 @@ class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
         )
         sw_js = (app_dir / "sw.js").read_text(encoding="utf-8")
         self.assertIn("ignoreSearch", sw_js)
+
+
+class _FakeKioskTransport:
+    """In-memory WebSocket transport stub for testing KioskSession directly."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.closed = False
+        self.close_code: int | None = None
+        self.close_message: bytes = b""
+
+    async def send_json(self, data: dict) -> None:
+        self.sent.append(data)
+
+    async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+        self.closed = True
+        self.close_code = code
+        self.close_message = message
+        return True
+
+    def results_by_id(self) -> dict[int, dict]:
+        return {
+            m["id"]: m
+            for m in self.sent
+            if m.get("type") == "result" and isinstance(m.get("id"), int)
+        }
+
+    def events(self) -> list[dict]:
+        return [m["event"] for m in self.sent if m.get("type") == "event" and "event" in m]
+
+
+class TestSchwirlV07KioskIsolation(unittest.TestCase):
+    def test_version_bump_and_kiosk_constants(self) -> None:
+        manifest = json.loads(
+            (REPO_ROOT / "custom_components" / "schwirl" / "manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual("0.7.0", const.VERSION)
+        self.assertEqual("0.7.0", manifest["version"])
+        self.assertEqual("schwirl.kiosk_devices", const.KIOSK_DEVICES_STORAGE_KEY)
+        self.assertEqual("/api/schwirl/kiosk/pair", const.API_KIOSK_PAIR_PATH)
+        self.assertEqual("/api/schwirl/kiosk/ws", const.API_KIOSK_WS_PATH)
+        self.assertEqual("Schwirl Kiosk", const.KIOSK_SYSTEM_USER_NAME)
+
+    def test_kiosk_device_registry_lifecycle_security_and_throttle(self) -> None:
+        async def _run() -> None:
+            clock = [1000.0]
+            hass = HomeAssistant()
+            registry = kiosk_devices.KioskDeviceRegistry(hass, time_fn=lambda: clock[0])
+            loaded = await registry.async_load()
+            self.assertIsNone(loaded["kiosk_user_id"])
+            self.assertEqual([], loaded["devices"])
+
+            await registry.async_set_kiosk_user_id("sys_kiosk_42")
+            self.assertEqual("sys_kiosk_42", registry.get_kiosk_user_id())
+
+            # Create pairing codes up to max 5 pending
+            codes: list[tuple[str, str]] = []
+            for idx in range(const.KIOSK_PAIRING_MAX_PENDING):
+                code, expires_at = await registry.async_create_pairing(
+                    "bedroom-mini",
+                    f"Display {idx}",
+                    created_by="u_admin",
+                )
+                self.assertRegex(code, r"^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$")
+                self.assertTrue(expires_at.endswith("Z"))
+                codes.append((code, expires_at))
+
+            # 6th pending code rejected
+            with self.assertRaises(ValueError):
+                await registry.async_create_pairing("bedroom-mini", "Overflow")
+
+            # Pairing codes are NEVER persisted to storage
+            raw_saved = json.dumps(hass._saved_stores[const.KIOSK_DEVICES_STORAGE_KEY])
+            for code, _ in codes:
+                self.assertNotIn(code, raw_saved)
+                self.assertNotIn(code.replace("-", ""), raw_saved)
+
+            # Redeem first code with lowercase + spaces + no hyphen
+            first_code = codes[0][0].lower().replace("-", " ")
+            redeemed = await registry.async_redeem_pairing(first_code, client_name="Kids Tablet")
+            self.assertIsNotNone(redeemed)
+            device, token = redeemed  # type: ignore[misc]
+            self.assertEqual("Kids Tablet", device["name"])
+            self.assertEqual("bedroom-mini", device["profile_device_id"])
+            self.assertNotIn("token_hash", device)
+            self.assertTrue(len(token) >= 32)
+
+            # Plaintext token is NEVER persisted in storage
+            stored_after = hass._saved_stores[const.KIOSK_DEVICES_STORAGE_KEY]
+            self.assertNotIn(token, json.dumps(stored_after))
+            self.assertEqual(1, len(stored_after["devices"]))  # type: ignore[index]
+            self.assertEqual(64, len(stored_after["devices"][0]["token_hash"]))  # type: ignore[index]
+
+            # Single-use: second redeem fails
+            self.assertIsNone(await registry.async_redeem_pairing(codes[0][0]))
+
+            # Authenticate valid/invalid tokens
+            authed = registry.authenticate(token)
+            self.assertIsNotNone(authed)
+            self.assertEqual(device["id"], authed["id"])  # type: ignore[index]
+            self.assertNotIn("token_hash", authed)  # type: ignore[operator]
+            self.assertIsNone(registry.authenticate("invalid-token"))
+
+            # Expired pending codes cannot be redeemed after TTL (600s)
+            clock[0] += const.KIOSK_PAIRING_TTL_SECONDS + 1
+            self.assertIsNone(await registry.async_redeem_pairing(codes[1][0]))
+
+            # Touch throttle: first touch persists, second at +100s does not persist, +601s persists
+            save_calls = [0]
+            orig_save = registry._store.async_save
+
+            async def _counting_save(data) -> None:
+                save_calls[0] += 1
+                await orig_save(data)
+
+            registry._store.async_save = _counting_save  # type: ignore[method-assign]
+            await registry.async_touch(device["id"])
+            self.assertEqual(1, save_calls[0])
+            self.assertIsNotNone(registry.list_devices()[0]["last_seen_at"])
+
+            clock[0] += 100.0
+            await registry.async_touch(device["id"])
+            self.assertEqual(1, save_calls[0])
+
+            clock[0] += const.KIOSK_TOUCH_THROTTLE_SECONDS + 1
+            await registry.async_touch(device["id"])
+            self.assertEqual(2, save_calls[0])
+
+            # Rename & Revoke + listener
+            renamed = await registry.async_rename(device["id"], "Playroom Kiosk")
+            self.assertIsNotNone(renamed)
+            self.assertEqual("Playroom Kiosk", renamed["name"])  # type: ignore[index]
+            with self.assertRaises(ValueError):
+                await registry.async_rename(device["id"], "   ")
+            self.assertIsNone(await registry.async_rename("nonexistent", "Name"))
+
+            revoked_events: list[str] = []
+            registry.add_revocation_listener(lambda kid: revoked_events.append(kid))
+            self.assertTrue(await registry.async_revoke(device["id"]))
+            self.assertEqual([device["id"]], revoked_events)
+            self.assertIsNone(registry.authenticate(token))
+            self.assertFalse(await registry.async_revoke(device["id"]))
+
+            await registry.async_remove_storage()
+            self.assertNotIn(const.KIOSK_DEVICES_STORAGE_KEY, hass._saved_stores)
+            self.assertIsNone(registry.get_kiosk_user_id())
+
+        asyncio.run(_run())
+
+    def test_kiosk_pair_view_auth_failure_ban_and_429_rate_limit(self) -> None:
+        async def _run() -> None:
+            ban_mod = sys.modules["homeassistant.components.http.ban"]
+            ban_mod.process_wrong_login.calls.clear()
+
+            clock = [2000.0]
+            hass = HomeAssistant()
+            registry = kiosk_devices.KioskDeviceRegistry(hass, time_fn=lambda: clock[0])
+            await registry.async_load()
+            code, _ = await registry.async_create_pairing("bedroom-mini", "Kids Display")
+
+            view = kiosk_api.SchwirlKioskPairView(
+                hass=hass,
+                registry=registry,
+                time_fn=lambda: clock[0],
+            )
+            self.assertFalse(view.requires_auth)
+            self.assertEqual(const.API_KIOSK_PAIR_PATH, view.url)
+
+            def _make_req(body: dict | None, bad_json: bool = False):
+                async def _json():
+                    if bad_json:
+                        raise ValueError("bad json")
+                    return body
+
+                return types.SimpleNamespace(json=_json, remote="192.168.1.50")
+
+            # 10 invalid attempts -> 401 + process_wrong_login + no-store
+            for _ in range(const.KIOSK_PAIR_FAIL_MAX_ATTEMPTS):
+                resp = await view.post(_make_req({"code": "BAD0-0000", "client_name": "Evil"}))
+                self.assertEqual(401, resp.status)
+                self.assertEqual("no-store", resp.headers.get("Cache-Control"))
+                self.assertEqual({"error": "invalid_pairing_code"}, json.loads(resp.text))
+            self.assertEqual(
+                const.KIOSK_PAIR_FAIL_MAX_ATTEMPTS,
+                len(ban_mod.process_wrong_login.calls),
+            )
+
+            # 11th attempt within 300s -> HTTP 429 even with valid code
+            resp_429 = await view.post(_make_req({"code": code, "client_name": "Late"}))
+            self.assertEqual(429, resp_429.status)
+            self.assertEqual("no-store", resp_429.headers.get("Cache-Control"))
+
+            # After 5-minute window expires -> valid code succeeds with 200 + no-store
+            clock[0] += const.KIOSK_PAIR_FAIL_WINDOW_SECONDS + 1
+            resp_200 = await view.post(_make_req({"code": code, "client_name": "Kids Tablet"}))
+            self.assertEqual(200, resp_200.status)
+            self.assertEqual("no-store", resp_200.headers.get("Cache-Control"))
+            payload = json.loads(resp_200.text)
+            self.assertIn("token", payload)
+            self.assertEqual("Kids Tablet", payload["device"]["name"])
+            self.assertNotIn("token_hash", payload["device"])
+
+        asyncio.run(_run())
+
+    def test_kiosk_session_auth_timeout_invalid_and_revocation(self) -> None:
+        async def _run() -> None:
+            ban_mod = sys.modules["homeassistant.components.http.ban"]
+            ban_mod.process_wrong_login.calls.clear()
+
+            hass = HomeAssistant()
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            registry = kiosk_devices.KioskDeviceRegistry(hass)
+            await registry.async_load()
+            sessions: set = set()
+            fake_req = types.SimpleNamespace(remote="10.0.0.5")
+
+            # 1. Auth timeout -> process_wrong_login + auth_invalid + 4401
+            t_timeout = _FakeKioskTransport()
+            s_timeout = kiosk_api.KioskSession(
+                hass,
+                store,
+                registry,
+                t_timeout,
+                request=fake_req,
+                sessions=sessions,
+                auth_timeout_seconds=0.02,
+            )
+            await s_timeout.start()
+            self.assertEqual("auth_required", t_timeout.sent[0]["type"])
+            await asyncio.sleep(0.05)
+            self.assertTrue(t_timeout.closed)
+            self.assertEqual(4401, t_timeout.close_code)
+            self.assertEqual("auth_invalid", t_timeout.sent[-1]["type"])
+            self.assertEqual(1, len(ban_mod.process_wrong_login.calls))
+
+            # 2. Invalid token -> process_wrong_login + auth_invalid + 4401
+            t_bad = _FakeKioskTransport()
+            s_bad = kiosk_api.KioskSession(
+                hass,
+                store,
+                registry,
+                t_bad,
+                request=fake_req,
+                sessions=sessions,
+                auth_timeout_seconds=5.0,
+            )
+            await s_bad.start()
+            await s_bad.handle_message({"type": "auth", "token": "wrong-token"})
+            self.assertTrue(t_bad.closed)
+            self.assertEqual(4401, t_bad.close_code)
+            self.assertEqual("auth_invalid", t_bad.sent[-1]["type"])
+            self.assertEqual(2, len(ban_mod.process_wrong_login.calls))
+
+            # 3. Valid token -> auth_ok + heartbeat + immediate 4401 on revoke
+            code, _ = await registry.async_create_pairing("bedroom-mini", "Bedroom Display")
+            device, token = await registry.async_redeem_pairing(code)  # type: ignore[misc]
+            t_ok = _FakeKioskTransport()
+            s_ok = kiosk_api.KioskSession(
+                hass,
+                store,
+                registry,
+                t_ok,
+                request=fake_req,
+                sessions=sessions,
+                auth_timeout_seconds=5.0,
+            )
+            await s_ok.start()
+            await s_ok.handle_message({"type": "auth", "token": token})
+            self.assertTrue(s_ok.authenticated)
+            self.assertIn(s_ok, sessions)
+            self.assertEqual("auth_ok", t_ok.sent[-1]["type"])
+            self.assertEqual(device["id"], t_ok.sent[-1]["device"]["id"])
+            self.assertEqual(
+                (const.EVENT_PANEL_HEARTBEAT, {"device_id": "bedroom-mini", "source": "web_kiosk"}),
+                hass.bus.fired[-1],
+            )
+
+            self.assertTrue(await registry.async_revoke(device["id"]))
+            self.assertTrue(t_ok.closed)
+            self.assertEqual(4401, t_ok.close_code)
+            self.assertNotIn(s_ok, sessions)
+
+        asyncio.run(_run())
+
+    def test_kiosk_session_bootstrap_states_subscribe_service_camera_pin_and_removal(self) -> None:
+        async def _run() -> None:
+            websocket_api.get_pin_rate_limiter().reset()
+            cam_mod = sys.modules["homeassistant.components.camera"]
+            cam_mod.async_request_stream.calls.clear()
+            exc_mod = sys.modules["homeassistant.exceptions"]
+
+            clock = [5000.0]
+            hass = HomeAssistant()
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [types.SimpleNamespace(entry_id="ma_live_01", title="MA", disabled_by=None)],
+            )
+            hass.states.set_states(
+                [
+                    types.SimpleNamespace(
+                        entity_id="light.kids_lamp",
+                        state="on",
+                        attributes={"brightness": 180},
+                        last_changed=None,
+                        last_updated=None,
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="camera.nursery",
+                        state="streaming",
+                        attributes={"access_token": "cam_tok"},
+                        last_changed=None,
+                        last_updated=None,
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="light.hallway",
+                        state="on",
+                        attributes={},
+                        last_changed=None,
+                        last_updated=None,
+                    ),
+                    types.SimpleNamespace(
+                        entity_id="switch.kitchen_oven",
+                        state="off",
+                        attributes={},
+                        last_changed=None,
+                        last_updated=None,
+                    ),
+                ]
+            )
+
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            cfg = store.config
+            cfg["kiosk_pin_hash"] = security.hash_pin("9999")
+            cfg["intercom"]["ice_servers"] = [
+                {
+                    "urls": ["turns:turn.example.com:5349"],
+                    "username": "turn-secret-user",
+                    "credential": "turn-secret-password",
+                }
+            ]
+            kids_prof = cfg["profiles"][2]  # bedroom-mini
+            kids_prof["allowed_ha_users"] = ["u_kids"]
+            kids_prof["enforce_entity_scope"] = False
+            kids_prof["kiosk_pin_hash"] = security.hash_pin("2468")
+            kids_prof["pages"][0]["tiles"].extend(
+                [
+                    {
+                        "type": "light",
+                        "id": "kids_lamp",
+                        "label": "Kids Lamp",
+                        "entity_id": "light.kids_lamp",
+                    },
+                    {
+                        "type": "camera",
+                        "id": "kids_cam",
+                        "label": "Nursery",
+                        "entity_id": "camera.nursery",
+                    },
+                ]
+            )
+            self.assertTrue((await store.async_save(cfg)).is_valid)
+
+            registry = kiosk_devices.KioskDeviceRegistry(hass, time_fn=lambda: clock[0])
+            await registry.async_load()
+            await registry.async_set_kiosk_user_id("sys_kiosk_user")
+            code, _ = await registry.async_create_pairing("bedroom-mini", "Kids Wall")
+            device, token = await registry.async_redeem_pairing(code)  # type: ignore[misc]
+
+            transport = _FakeKioskTransport()
+            sessions: set = set()
+            session = kiosk_api.KioskSession(
+                hass,
+                store,
+                registry,
+                transport,
+                sessions=sessions,
+                time_fn=lambda: clock[0],
+            )
+            await session.start()
+            await session.handle_message({"type": "auth", "token": token})
+
+            # 1. Bootstrap isolation (only bedroom-mini, no hashes, no ICE creds, no allowed_ha_users)
+            await session.handle_message({"id": 1, "type": "bootstrap"})
+            boot_res = transport.results_by_id()[1]
+            self.assertTrue(boot_res["success"])
+            boot = boot_res["result"]
+            self.assertTrue(boot["kiosk"])
+            self.assertTrue(boot["has_global_pin"])
+            self.assertIsNone(boot["config"]["default_profile"])
+            self.assertEqual(["bedroom-mini"], [p["device_id"] for p in boot["config"]["profiles"]])
+            self.assertTrue(boot["config"]["profiles"][0]["has_pin"])
+            self.assertEqual("ma_live_01", boot["config"]["music_assistant"]["config_entry_id"])
+            self.assertNotIn("ice_servers", boot["config"]["intercom"])
+            boot_json = json.dumps(boot)
+            for forbidden in (
+                "kiosk_pin_hash",
+                "allowed_ha_users",
+                "enforce_entity_scope",
+                "turn-secret-user",
+                "turn-secret-password",
+                "hallway-main",
+            ):
+                if forbidden == "hallway-main":
+                    # hallway-main is only allowed as an intercom peer device_id, never as a profile!
+                    self.assertNotIn(
+                        "hallway-main",
+                        [p["device_id"] for p in boot["config"]["profiles"]],
+                    )
+                else:
+                    self.assertNotIn(forbidden, boot_json)
+
+            # 2. get_states strictly filtered to scope.readable_entities
+            await session.handle_message({"id": 2, "type": "get_states"})
+            states_res = transport.results_by_id()[2]["result"]
+            returned_ids = {s["entity_id"] for s in states_res}
+            self.assertEqual({"light.kids_lamp", "camera.nursery"}, returned_ids)
+
+            # 3. subscribe filters state_changed and targeted doorbell/alert events
+            await session.handle_message({"id": 3, "type": "subscribe"})
+            self.assertTrue(transport.results_by_id()[3]["success"])
+
+            hass.bus.async_fire(
+                "state_changed",
+                {
+                    "entity_id": "light.hallway",
+                    "new_state": types.SimpleNamespace(entity_id="light.hallway", state="off", attributes={}),
+                    "old_state": None,
+                },
+            )
+            hass.bus.async_fire(
+                "state_changed",
+                {
+                    "entity_id": "light.kids_lamp",
+                    "new_state": types.SimpleNamespace(entity_id="light.kids_lamp", state="off", attributes={}),
+                    "old_state": None,
+                },
+            )
+            hass.bus.async_fire(
+                const.EVENT_DOORBELL_RING,
+                {"target_device_id": "kitchen-mid", "camera_entity_id": "camera.front"},
+            )
+            hass.bus.async_fire(
+                const.EVENT_ALERT,
+                {"target_device_id": "bedroom-mini", "message": "Bedtime"},
+            )
+            hass.bus.async_fire(
+                const.EVENT_DOORBELL_RING,
+                {"target_device_id": "all", "camera_entity_id": "camera.front"},
+            )
+            await asyncio.sleep(0)
+
+            evts = transport.events()
+            state_evts = [e for e in evts if e["event_type"] == "state_changed"]
+            self.assertEqual(["light.kids_lamp"], [e["data"]["entity_id"] for e in state_evts])
+            targeted_evts = [
+                e for e in evts if e["event_type"] in (const.EVENT_DOORBELL_RING, const.EVENT_ALERT)
+            ]
+            self.assertEqual(
+                [
+                    (const.EVENT_ALERT, "bedroom-mini"),
+                    (const.EVENT_DOORBELL_RING, "all"),
+                ],
+                [(e["event_type"], e["data"]["target_device_id"]) for e in targeted_evts],
+            )
+
+            # 4. call_service enforces scope + passes Context(user_id=kiosk_user_id)
+            hass.services.next_response = {"called": True}
+            await session.handle_message(
+                {
+                    "id": 4,
+                    "type": "call_service",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": "light.kids_lamp"},
+                    "return_response": True,
+                }
+            )
+            self.assertTrue(transport.results_by_id()[4]["success"])
+            self.assertEqual({"response": {"called": True}}, transport.results_by_id()[4]["result"])
+            self.assertEqual("sys_kiosk_user", hass.services.calls[-1]["context"].user_id)
+
+            # Cross-room service call blocked
+            await session.handle_message(
+                {
+                    "id": 5,
+                    "type": "call_service",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": "light.hallway"},
+                }
+            )
+            self.assertFalse(transport.results_by_id()[5]["success"])
+            self.assertEqual("unauthorized", transport.results_by_id()[5]["error"]["code"])
+
+            # Service errors handled cleanly without tracebacks
+            async def _raise_validation(*_args, **_kwargs):
+                raise exc_mod.ServiceValidationError("secret internal path /var/ha")
+
+            orig_async_call = hass.services.async_call
+            hass.services.async_call = _raise_validation  # type: ignore[method-assign]
+            await session.handle_message(
+                {
+                    "id": 6,
+                    "type": "call_service",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": "light.kids_lamp"},
+                }
+            )
+            err6 = transport.results_by_id()[6]["error"]
+            self.assertEqual("service_validation_error", err6["code"])
+            self.assertNotIn("/var/ha", err6["message"])
+            hass.services.async_call = orig_async_call  # type: ignore[method-assign]
+
+            # 5. camera_stream authorization
+            await session.handle_message(
+                {"id": 7, "type": "camera_stream", "entity_id": "camera.nursery"}
+            )
+            self.assertTrue(transport.results_by_id()[7]["success"])
+            self.assertIn("master_playlist.m3u8", transport.results_by_id()[7]["result"]["url"])
+
+            await session.handle_message(
+                {"id": 8, "type": "camera_stream", "entity_id": "camera.kitchen"}
+            )
+            self.assertFalse(transport.results_by_id()[8]["success"])
+            self.assertEqual("unauthorized", transport.results_by_id()[8]["error"]["code"])
+
+            # 6. verify_pin uses own profile PIN + shared limiter
+            await session.handle_message({"id": 9, "type": "verify_pin", "pin": "2468"})
+            self.assertEqual(
+                {"valid": True, "locked_seconds": 0, "configured": True},
+                transport.results_by_id()[9]["result"],
+            )
+            await session.handle_message({"id": 10, "type": "verify_pin", "pin": "9999"})
+            self.assertFalse(transport.results_by_id()[10]["result"]["valid"])
+
+            # 7. heartbeat fires event strictly for own profile and touches registry
+            await session.handle_message(
+                {
+                    "id": 11,
+                    "type": "heartbeat",
+                    "metadata": {"device_id": "hallway-main", "app_version": "0.7.0-web"},
+                }
+            )
+            self.assertTrue(transport.results_by_id()[11]["success"])
+            hb_type, hb_data = hass.bus.fired[-1]
+            self.assertEqual(const.EVENT_PANEL_HEARTBEAT, hb_type)
+            self.assertEqual("bedroom-mini", hb_data["device_id"])
+            self.assertEqual("web_kiosk", hb_data["source"])
+            self.assertIsNotNone(registry.list_devices()[0]["last_seen_at"])
+
+            # 8. Rate limit (>20 cmd/s)
+            for idx in range(100, 125):
+                await session.handle_message({"id": idx, "type": "heartbeat"})
+            rate_limited = [
+                m
+                for m in transport.sent
+                if m.get("type") == "result"
+                and not m.get("success")
+                and m.get("error", {}).get("code") == "rate_limited"
+            ]
+            self.assertTrue(len(rate_limited) >= 1)
+
+            # 9. Deleting assigned profile fires profile_removed and closes session with 4404
+            updated_cfg = store.config
+            updated_cfg["profiles"] = [
+                p for p in updated_cfg["profiles"] if p["device_id"] != "bedroom-mini"
+            ]
+            self.assertTrue((await store.async_save(updated_cfg)).is_valid)
+            hass.bus.async_fire(const.EVENT_CONFIG_UPDATED, {"etag": store.etag})
+            await asyncio.sleep(0)
+            self.assertTrue(transport.closed)
+            self.assertEqual(4404, transport.close_code)
+            self.assertTrue(any(e["event_type"] == "profile_removed" for e in transport.events()))
+
+        asyncio.run(_run())
+
+    def test_admin_kiosk_ws_commands_and_entry_lifecycle(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            entry = sys.modules["homeassistant.config_entries"].ConfigEntry(
+                entry_id="entry_kiosk",
+                options={
+                    const.CONF_SHOW_SIDEBAR_PANEL: True,
+                    const.CONF_SHOW_DASHBOARD_PANEL: True,
+                    const.CONF_OFFLINE_TIMEOUT_SECONDS: 90,
+                },
+            )
+            ok = await schwirl_init.async_setup_entry(hass, entry)
+            self.assertTrue(ok)
+
+            runtime = hass.data[const.DOMAIN][entry.entry_id]
+            registry: kiosk_devices.KioskDeviceRegistry = runtime["kiosk_registry"]
+            kiosk_uid = registry.get_kiosk_user_id()
+            self.assertIsNotNone(kiosk_uid)
+            kiosk_user = await hass.auth.async_get_user(kiosk_uid)
+            self.assertIsNotNone(kiosk_user)
+            self.assertEqual(const.KIOSK_SYSTEM_USER_NAME, kiosk_user.name)
+            self.assertFalse(kiosk_user.is_admin)
+            self.assertEqual(["system-users"], kiosk_user.group_ids)
+
+            view_urls = {getattr(v, "url", "") for v in hass.http.views}
+            self.assertIn(const.API_KIOSK_PAIR_PATH, view_urls)
+            self.assertIn(const.API_KIOSK_WS_PATH, view_urls)
+
+            admin = types.SimpleNamespace(id="u_admin", name="Sam", is_admin=True)
+            conn = _FakeWsConnection(user=admin)
+
+            # Unknown profile rejected
+            await websocket_api.ws_kiosk_pairing_create(
+                hass,
+                conn,
+                {"id": 1, "type": "schwirl/kiosk/pairing/create", "device_id": "missing", "name": "Test"},
+            )
+            self.assertEqual("profile_not_found", conn.errors[-1][1])
+
+            # Create pairing code
+            await websocket_api.ws_kiosk_pairing_create(
+                hass,
+                conn,
+                {"id": 2, "type": "schwirl/kiosk/pairing/create", "device_id": "kitchen-mid", "name": "Kitchen Wall"},
+            )
+            create_res = conn.results[-1][1]
+            code = create_res["code"]
+            self.assertEqual(f"/schwirl_panel/app/index.html?pair={code}", create_res["pair_url"])
+
+            # Redeem and verify devices/list online flag from PresenceTracker
+            device, token = await registry.async_redeem_pairing(code)  # type: ignore[misc]
+            transport = _FakeKioskTransport()
+            session = kiosk_api.KioskSession(
+                hass,
+                runtime["store"],
+                registry,
+                transport,
+                sessions=runtime["kiosk_sessions"],
+            )
+            await session.start()
+            await session.handle_message({"type": "auth", "token": token})
+
+            websocket_api.ws_kiosk_devices_list(
+                hass,
+                conn,
+                {"id": 3, "type": "schwirl/kiosk/devices/list"},
+            )
+            listed = conn.results[-1][1]["devices"]
+            self.assertEqual(1, len(listed))
+            self.assertEqual(device["id"], listed[0]["id"])
+            self.assertTrue(listed[0]["online"])
+
+            # Rename device
+            await websocket_api.ws_kiosk_devices_rename(
+                hass,
+                conn,
+                {"id": 4, "type": "schwirl/kiosk/devices/rename", "kiosk_id": device["id"], "name": "Kitchen Island"},
+            )
+            self.assertEqual("Kitchen Island", conn.results[-1][1]["device"]["name"])
+
+            # Revoke via admin WS closes session with 4401 and removes device from list
+            await websocket_api.ws_kiosk_devices_revoke(
+                hass,
+                conn,
+                {"id": 5, "type": "schwirl/kiosk/devices/revoke", "kiosk_id": device["id"]},
+            )
+            self.assertTrue(conn.results[-1][1]["revoked"])
+            self.assertTrue(transport.closed)
+            self.assertEqual(4401, transport.close_code)
+            websocket_api.ws_kiosk_devices_list(
+                hass,
+                conn,
+                {"id": 6, "type": "schwirl/kiosk/devices/list"},
+            )
+            self.assertEqual([], conn.results[-1][1]["devices"])
+
+            # Unload entry closes remaining active kiosk sessions
+            code2, _ = await registry.async_create_pairing("hallway-main", "Hallway Wall")
+            _, token2 = await registry.async_redeem_pairing(code2)  # type: ignore[misc]
+            transport2 = _FakeKioskTransport()
+            session2 = kiosk_api.KioskSession(
+                hass,
+                runtime["store"],
+                registry,
+                transport2,
+                sessions=runtime["kiosk_sessions"],
+            )
+            await session2.start()
+            await session2.handle_message({"type": "auth", "token": token2})
+            self.assertTrue(await schwirl_init.async_unload_entry(hass, entry))
+            self.assertTrue(transport2.closed)
+            self.assertEqual(1001, transport2.close_code)
+
+            # Remove entry deletes system user and removes storage
+            await schwirl_init.async_remove_entry(hass, entry)
+            self.assertIn(kiosk_uid, hass.auth.removed_user_ids)
+            self.assertNotIn(const.KIOSK_DEVICES_STORAGE_KEY, hass._saved_stores)
+
+        asyncio.run(_run())
+
+    def test_v07_static_kiosk_client_and_llat_removal(self) -> None:
+        dashboard_dir = REPO_ROOT / "custom_components" / "schwirl" / "frontend" / "dashboard"
+        kiosk_client_path = dashboard_dir / "kiosk-client.js"
+        ha_client_path = dashboard_dir / "ha-client.js"
+        i18n_path = dashboard_dir / "dashboard-i18n.js"
+        self.assertTrue(kiosk_client_path.exists(), "kiosk-client.js must exist")
+        kiosk_src = kiosk_client_path.read_text(encoding="utf-8")
+        ha_src = ha_client_path.read_text(encoding="utf-8")
+        i18n_src = i18n_path.read_text(encoding="utf-8")
+        self.assertIn("export class SchwirlKioskClient", kiosk_src)
+        for required_method in (
+            "getConnectionStatus(",
+            "getStates(",
+            "onStateChange(",
+            "onEvent(",
+            "onConnectionChange(",
+            "onSignedUrlReady(",
+            "onRevoked(",
+            "connectStandalone(",
+            "bootstrap(",
+            "callService(",
+            "verifyPin(",
+            "sendHeartbeat(",
+            "fetchCalendarEvents(",
+            "requestCameraStream(",
+            "getAuthUrl(",
+            "signPath(",
+            "logout(",
+            "destroy(",
+        ):
+            self.assertIn(required_method, kiosk_src, f"Missing {required_method} in kiosk-client.js")
+        self.assertNotIn("saveLlat", ha_src)
+        self.assertIn("requestCameraStream(", ha_src)
+        self.assertNotIn("auth.llat_", i18n_src)
 
 
 if __name__ == "__main__":

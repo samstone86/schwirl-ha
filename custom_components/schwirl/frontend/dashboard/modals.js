@@ -1358,26 +1358,54 @@ function renderSettingsModal(modalState, ctx) {
     wakeLockEnabled,
     integrationVersion,
     isStandalone,
+    isKioskMode,
+    kioskDevice,
   } = ctx;
   const profiles = Array.isArray(config?.profiles) ? config.profiles : [];
   const themeVal = themeOverride || "adaptive";
   const langVal = langPref || "auto";
+  const kioskDeviceName = kioskDevice?.name || profile?.display_name || "—";
+  const boundProfileName =
+    profile?.display_name || profile?.device_id || kioskDevice?.profile_device_id || "—";
 
   const bodyHtml = `
-    <div class="card-surface">
-      <label class="settings-label" for="schwirl-setting-profile">${escapeHtml(t("settings.profile"))}</label>
-      <select id="schwirl-setting-profile" class="auth-input" data-modal-select="profile">
-        ${profiles
-          .map(
-            (p) => `
-              <option value="${escapeHtml(p.device_id)}" ${p.device_id === profile?.device_id ? "selected" : ""}>
-                ${escapeHtml(p.display_name || p.device_id)} (${escapeHtml(p.device_id)})
-              </option>
-            `
-          )
-          .join("")}
-      </select>
-    </div>
+    ${
+      isKioskMode
+        ? `
+          <div class="card-surface">
+            <span class="kiosk-badge">
+              ${renderIcon("lock", "schwirl-icon schwirl-icon--sm")}
+              <span>${escapeHtml(t("settings.kiosk_paired_badge"))}</span>
+            </span>
+            <div class="kiosk-meta-grid">
+              <div class="kiosk-meta-item">
+                <span class="tile__meta">${escapeHtml(t("settings.kiosk_device_name"))}</span>
+                <strong class="list-item__title">${escapeHtml(kioskDeviceName)}</strong>
+              </div>
+              <div class="kiosk-meta-item">
+                <span class="tile__meta">${escapeHtml(t("settings.kiosk_bound_profile"))}</span>
+                <strong class="list-item__title">${escapeHtml(boundProfileName)}</strong>
+              </div>
+            </div>
+          </div>
+        `
+        : `
+          <div class="card-surface">
+            <label class="settings-label" for="schwirl-setting-profile">${escapeHtml(t("settings.profile"))}</label>
+            <select id="schwirl-setting-profile" class="auth-input" data-modal-select="profile">
+              ${profiles
+                .map(
+                  (p) => `
+                    <option value="${escapeHtml(p.device_id)}" ${p.device_id === profile?.device_id ? "selected" : ""}>
+                      ${escapeHtml(p.display_name || p.device_id)} (${escapeHtml(p.device_id)})
+                    </option>
+                  `
+                )
+                .join("")}
+            </select>
+          </div>
+        `
+    }
 
     <div class="card-surface">
       <div class="settings-row">
@@ -1441,10 +1469,24 @@ function renderSettingsModal(modalState, ctx) {
     </div>
 
     <div class="card-surface">
-      <label class="settings-row settings-check">
-        <span>${escapeHtml(t("settings.heartbeat"))}</span>
-        <input type="checkbox" data-modal-check="heartbeat" ${heartbeatEnabled ? "checked" : ""} />
-      </label>
+      ${
+        isKioskMode
+          ? `
+            <div class="settings-row">
+              <span class="settings-check">${escapeHtml(t("settings.heartbeat"))}</span>
+              <span class="status-pill status-pill--active">
+                <span class="status-pill__dot"></span>
+                <span>${escapeHtml(t("state.active"))}</span>
+              </span>
+            </div>
+          `
+          : `
+            <label class="settings-row settings-check">
+              <span>${escapeHtml(t("settings.heartbeat"))}</span>
+              <input type="checkbox" data-modal-check="heartbeat" ${heartbeatEnabled ? "checked" : ""} />
+            </label>
+          `
+      }
       <label class="settings-row settings-check">
         <span>${escapeHtml(t("settings.wake_lock"))}</span>
         <input type="checkbox" data-modal-check="wake_lock" ${wakeLockEnabled ? "checked" : ""} />
@@ -1454,16 +1496,24 @@ function renderSettingsModal(modalState, ctx) {
     <div class="card-surface">
       <div class="settings-row">
         <span class="tile__meta">${escapeHtml(t("settings.version"))}</span>
-        <span class="status-pill">v${escapeHtml(integrationVersion || "0.6.1")}</span>
+        <span class="status-pill">v${escapeHtml(integrationVersion || "0.7.0")}</span>
       </div>
       ${
-        isStandalone
+        isKioskMode
           ? `
-            <button type="button" class="btn btn--danger" data-modal-action="settings-logout">
-              ${escapeHtml(t("settings.logout"))}
+            <button type="button" class="btn btn--unpair" data-modal-action="settings-unpair">
+              ${renderIcon("lock_open", "schwirl-icon schwirl-icon--sm")}
+              <span>${escapeHtml(t("settings.kiosk_unpair_btn"))}</span>
             </button>
+            <div class="kiosk-hint">${escapeHtml(t("settings.kiosk_unpair_hint"))}</div>
           `
-          : ""
+          : isStandalone
+            ? `
+              <button type="button" class="btn btn--danger" data-modal-action="settings-logout">
+                ${escapeHtml(t("settings.logout"))}
+              </button>
+            `
+            : ""
       }
     </div>
   `;
@@ -1558,63 +1608,99 @@ export function renderAlertBanners(alerts, ctx) {
 }
 
 /**
- * Render the standalone PWA onboarding / auth screen (OAuth2 + collapsible LLAT).
+ * Render the standalone PWA onboarding / pairing & personal auth screen.
  * @param {Record<string, any>} authState
  * @param {Record<string, any>} ctx
  * @returns {string}
  */
 export function renderAuthView(authState, ctx) {
   const { t } = ctx;
-  const showLlat = Boolean(authState?.showLlat);
+  const pairing = Boolean(authState?.pairing);
   const errorMsg = authState?.error || "";
   const targetDevice = authState?.targetDeviceId || "";
+  const pairCodeDraft = authState?.pairCodeDraft || "";
+  const pairNameDraft = authState?.pairNameDraft || "";
 
   return `
     <div class="auth-screen">
-      <div class="auth-card">
-        <div class="auth-card__brand">
-          <div class="auth-card__logo">${renderIcon("bird", "schwirl-icon schwirl-icon--lg")}</div>
-          <div>
-            <h1 class="topbar__title">${escapeHtml(t("auth.title"))}</h1>
-            <div class="tile__meta">${escapeHtml(t("auth.subtitle"))}</div>
+      <div class="auth-layout">
+        <div class="auth-header">
+          <div class="auth-card__brand">
+            <div class="auth-card__logo">${renderIcon("bird", "schwirl-icon schwirl-icon--lg")}</div>
+            <div>
+              <h1 class="topbar__title">${escapeHtml(t("auth.title"))}</h1>
+              <div class="tile__meta">${escapeHtml(t("auth.subtitle"))}</div>
+            </div>
           </div>
+          ${
+            targetDevice
+              ? `<div class="status-pill">${escapeHtml(t("auth.device_hint", { deviceId: targetDevice }))}</div>`
+              : ""
+          }
         </div>
 
-        ${
-          targetDevice
-            ? `<div class="status-pill">${escapeHtml(t("auth.device_hint", { deviceId: targetDevice }))}</div>`
-            : ""
-        }
-        ${errorMsg ? `<div class="error-box">${escapeHtml(errorMsg)}</div>` : ""}
+        ${errorMsg ? `<div class="error-box" role="alert">${escapeHtml(errorMsg)}</div>` : ""}
 
-        <button type="button" class="btn btn--primary" data-auth-action="oauth">
-          ${escapeHtml(t("auth.oauth_btn"))}
-        </button>
+        <div class="auth-cards">
+          <section class="auth-card auth-card--primary" aria-labelledby="schwirl-pair-heading">
+            <div class="auth-card__header">
+              <h2 id="schwirl-pair-heading" class="auth-card__title">${escapeHtml(t("auth.pair_heading"))}</h2>
+              <div class="tile__meta">${escapeHtml(t("auth.pair_subtitle"))}</div>
+            </div>
 
-        <button type="button" class="btn btn--outlined" data-auth-action="toggle-llat">
-          ${escapeHtml(t("auth.llat_toggle"))}
-        </button>
-
-        ${
-          showLlat
-            ? `
-              <form class="sheet-one-col" data-auth-form="llat">
-                <label class="tile__meta" for="schwirl-llat-input">${escapeHtml(t("auth.llat_label"))}</label>
+            <form class="sheet-one-col" data-auth-form="pair">
+              <div class="auth-field">
+                <label class="settings-label" for="schwirl-pair-code">${escapeHtml(t("auth.pair_code_label"))}</label>
                 <input
-                  id="schwirl-llat-input"
-                  type="password"
+                  id="schwirl-pair-code"
+                  type="text"
+                  class="auth-input auth-input--code"
+                  autocomplete="off"
+                  autocapitalize="characters"
+                  spellcheck="false"
+                  maxlength="12"
+                  placeholder="${escapeHtml(t("auth.pair_code_placeholder"))}"
+                  value="${escapeHtml(pairCodeDraft)}"
+                  ${pairing ? "disabled" : ""}
+                />
+              </div>
+
+              <div class="auth-field">
+                <label class="settings-label" for="schwirl-pair-name">${escapeHtml(t("auth.pair_name_label"))}</label>
+                <input
+                  id="schwirl-pair-name"
+                  type="text"
                   class="auth-input"
                   autocomplete="off"
-                  placeholder="${escapeHtml(t("auth.llat_placeholder"))}"
-                  value="${escapeHtml(authState?.llatDraft || "")}"
+                  maxlength="64"
+                  placeholder="${escapeHtml(t("auth.pair_name_placeholder"))}"
+                  value="${escapeHtml(pairNameDraft)}"
+                  ${pairing ? "disabled" : ""}
                 />
-                <button type="submit" class="btn btn--tonal">
-                  ${escapeHtml(t("auth.llat_submit"))}
-                </button>
-              </form>
-            `
-            : ""
-        }
+              </div>
+
+              <button type="submit" class="btn btn--primary" ${pairing ? "disabled" : ""}>
+                ${
+                  pairing
+                    ? `<span class="auth-spinner" aria-hidden="true"></span><span>${escapeHtml(t("auth.pairing_in_progress"))}</span>`
+                    : `${renderIcon("lock_open", "schwirl-icon schwirl-icon--sm")}<span>${escapeHtml(t("auth.pair_btn"))}</span>`
+                }
+              </button>
+            </form>
+          </section>
+
+          <section class="auth-card auth-card--secondary" aria-labelledby="schwirl-oauth-heading">
+            <div class="auth-card__header">
+              <h2 id="schwirl-oauth-heading" class="auth-card__title">${escapeHtml(t("auth.oauth_btn"))}</h2>
+              <div class="tile__meta">${escapeHtml(t("auth.oauth_personal_subtitle"))}</div>
+            </div>
+
+            <button type="button" class="btn btn--tonal" data-auth-action="oauth" ${pairing ? "disabled" : ""}>
+              ${renderIcon("home", "schwirl-icon schwirl-icon--sm")}
+              <span>${escapeHtml(t("auth.oauth_personal_btn"))}</span>
+            </button>
+          </section>
+        </div>
       </div>
     </div>
   `;
@@ -1811,6 +1897,9 @@ export function bindModalEvents(rootEl, modalStateOrGetter, handlersOrGetter = {
         break;
       case "settings-logout":
         handlers.onSettingsLogout?.();
+        break;
+      case "settings-unpair":
+        handlers.onSettingsUnpair?.();
         break;
       default:
         break;
