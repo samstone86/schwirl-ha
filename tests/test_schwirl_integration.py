@@ -55,6 +55,8 @@ def _install_ha_stubs() -> None:
     class FakeConfigEntries:
         def __init__(self) -> None:
             self._entries_by_domain: dict[str, list] = {}
+            self.forwarded_setups: list[tuple[object, list]] = []
+            self.unloaded_platforms: list[tuple[object, list]] = []
 
         def set_entries(self, domain: str, entries: list) -> None:
             self._entries_by_domain[domain] = list(entries)
@@ -64,9 +66,21 @@ def _install_ha_stubs() -> None:
                 return [e for lst in self._entries_by_domain.values() for e in lst]
             return list(self._entries_by_domain.get(domain, []))
 
+        async def async_forward_entry_setups(self, entry, platforms: list) -> None:
+            self.forwarded_setups.append((entry, list(platforms)))
+
+        async def async_unload_platforms(self, entry, platforms: list) -> bool:
+            self.unloaded_platforms.append((entry, list(platforms)))
+            return True
+
+        async def async_reload(self, entry_id: str) -> None:
+            return None
+
     class FakeServices:
         def __init__(self) -> None:
             self._handlers: dict[tuple[str, str], tuple[object, object | None]] = {}
+            self.calls: list[dict] = []
+            self.next_response: object = None
 
         def has_service(self, domain: str, service: str) -> bool:
             return (domain, service) in self._handlers
@@ -77,13 +91,36 @@ def _install_ha_stubs() -> None:
         def async_remove(self, domain: str, service: str) -> None:
             self._handlers.pop((domain, service), None)
 
-        async def async_call(self, domain: str, service: str, service_data: dict | None = None) -> None:
-            handler, schema = self._handlers[(domain, service)]
-            data = dict(service_data or {})
-            if callable(schema):
-                data = schema(data)
-            call = types.SimpleNamespace(domain=domain, service=service, data=data)
-            await handler(call)
+        async def async_call(
+            self,
+            domain: str,
+            service: str,
+            service_data: dict | None = None,
+            *,
+            target: dict | None = None,
+            blocking: bool = False,
+            context=None,
+            return_response: bool = False,
+        ):
+            self.calls.append(
+                {
+                    "domain": domain,
+                    "service": service,
+                    "service_data": dict(service_data or {}),
+                    "target": target,
+                    "blocking": blocking,
+                    "context": context,
+                    "return_response": return_response,
+                }
+            )
+            if (domain, service) in self._handlers:
+                handler, schema = self._handlers[(domain, service)]
+                data = dict(service_data or {})
+                if callable(schema):
+                    data = schema(data)
+                call = types.SimpleNamespace(domain=domain, service=service, data=data)
+                await handler(call)
+            return self.next_response if return_response else None
 
     class FakeStates:
         def __init__(self) -> None:
@@ -98,15 +135,40 @@ def _install_ha_stubs() -> None:
         def async_all(self) -> list:
             return list(self._states)
 
+    class FakeHttp:
+        def __init__(self) -> None:
+            self.views: list = []
+            self.static_paths: list = []
+
+        def register_view(self, view) -> None:
+            self.views.append(view)
+
+        async def async_register_static_paths(self, configs: list) -> None:
+            self.static_paths.extend(configs)
+
+    class FakeAuth:
+        def __init__(self) -> None:
+            self._users: list = []
+
+        def set_users(self, users: list) -> None:
+            self._users = list(users)
+
+        async def async_get_users(self) -> list:
+            return list(self._users)
+
     class FakeHass:
         def __init__(self) -> None:
             self.bus = FakeBus()
             self.config_entries = FakeConfigEntries()
             self.services = FakeServices()
             self.states = FakeStates()
+            self.http = FakeHttp()
+            self.auth = FakeAuth()
             self.data: dict = {}
             self._saved_stores: dict[str, object] = {}
             self._scheduled_callbacks: list[tuple[int, object]] = []
+            self.registered_panels: list[dict] = []
+            self.removed_panels: list[str] = []
 
     class FakeStore:
         def __init__(self, hass, version: int, key: str) -> None:
@@ -147,32 +209,105 @@ def _install_ha_stubs() -> None:
             self.content_type = content_type
             self.headers = headers or {}
 
+    ha_const = types.ModuleType("homeassistant.const")
+    ha_config_entries = types.ModuleType("homeassistant.config_entries")
+    ha_frontend = types.ModuleType("homeassistant.components.frontend")
+    ha_panel_custom = types.ModuleType("homeassistant.components.panel_custom")
+
+    class FakePlatform:
+        BINARY_SENSOR = "binary_sensor"
+
+    class FakeStaticPathConfig:
+        def __init__(self, url_path: str, path: str, cache_headers: bool = True) -> None:
+            self.url_path = url_path
+            self.path = path
+            self.cache_headers = cache_headers
+
+    class FakeConfigEntry:
+        def __init__(self, entry_id: str = "entry_1", options: dict | None = None, data: dict | None = None) -> None:
+            self.entry_id = entry_id
+            self.options = dict(options or {})
+            self.data = dict(data or {})
+            self._on_unload: list = []
+            self._update_listeners: list = []
+
+        def async_on_unload(self, func) -> None:
+            self._on_unload.append(func)
+
+        def add_update_listener(self, func):
+            self._update_listeners.append(func)
+            return func
+
+    class FakeConfigFlow:
+        def __init_subclass__(cls, domain: str | None = None, **kwargs) -> None:
+            cls.domain = domain
+
+        async def async_set_unique_id(self, unique_id: str) -> None:
+            self._unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self) -> None:
+            return None
+
+        def async_create_entry(self, *, title: str, data: dict, options: dict | None = None) -> dict:
+            return {"type": "create_entry", "title": title, "data": data, "options": options or {}}
+
+        def async_show_form(self, *, step_id: str, data_schema=None) -> dict:
+            return {"type": "form", "step_id": step_id, "data_schema": data_schema}
+
+    class FakeOptionsFlow:
+        def async_create_entry(self, *, title: str, data: dict) -> dict:
+            return {"type": "create_entry", "title": title, "data": data}
+
+        def async_show_form(self, *, step_id: str, data_schema=None) -> dict:
+            return {"type": "form", "step_id": step_id, "data_schema": data_schema}
+
+    async def fake_async_register_panel(hass, **kwargs) -> None:
+        hass.registered_panels.append(dict(kwargs))
+
+    def fake_async_remove_panel(hass, url_path: str) -> None:
+        hass.removed_panels.append(url_path)
+
     ha_core.HomeAssistant = FakeHass
     ha_core.ServiceCall = types.SimpleNamespace
     ha_core.Event = types.SimpleNamespace
     ha_core.CALLBACK_TYPE = object
     ha_core.callback = lambda fn: fn
 
+    ha_const.Platform = FakePlatform
+    ha_config_entries.ConfigEntry = FakeConfigEntry
+    ha_config_entries.ConfigFlow = FakeConfigFlow
+    ha_config_entries.ConfigFlowResult = dict
+    ha_config_entries.OptionsFlow = FakeOptionsFlow
+
     ha_storage.Store = FakeStore
     ha_event.async_call_later = fake_async_call_later
     ha_http.HomeAssistantView = FakeHomeAssistantView
+    ha_http.StaticPathConfig = FakeStaticPathConfig
+    ha_frontend.async_remove_panel = fake_async_remove_panel
+    ha_panel_custom.async_register_panel = fake_async_register_panel
     ha_ws.ActiveConnection = object
     ha_ws.async_register_command = lambda hass, cmd: None
     ha_ws.websocket_command = lambda schema: (lambda fn: fn)
     ha_ws.require_admin = lambda fn: fn
     ha_ws.async_response = lambda fn: fn
     ha_components.websocket_api = ha_ws
+    ha_components.frontend = ha_frontend
+    ha_components.panel_custom = ha_panel_custom
     web_mod.Response = FakeResponse
     web_mod.Request = types.SimpleNamespace
     aiohttp_mod.web = web_mod
 
     sys.modules["homeassistant"] = ha
     sys.modules["homeassistant.core"] = ha_core
+    sys.modules["homeassistant.const"] = ha_const
+    sys.modules["homeassistant.config_entries"] = ha_config_entries
     sys.modules["homeassistant.helpers"] = ha_helpers
     sys.modules["homeassistant.helpers.storage"] = ha_storage
     sys.modules["homeassistant.helpers.event"] = ha_event
     sys.modules["homeassistant.components"] = ha_components
     sys.modules["homeassistant.components.http"] = ha_http
+    sys.modules["homeassistant.components.frontend"] = ha_frontend
+    sys.modules["homeassistant.components.panel_custom"] = ha_panel_custom
     sys.modules["homeassistant.components.websocket_api"] = ha_ws
     sys.modules["aiohttp"] = aiohttp_mod
     sys.modules["aiohttp.web"] = web_mod
@@ -219,6 +354,25 @@ def _install_ha_stubs() -> None:
 
             return _validate
 
+        def _coerce(target_type):
+            def _validate(val):
+                try:
+                    return target_type(val)
+                except (TypeError, ValueError) as err:
+                    raise Invalid(str(err)) from err
+
+            return _validate
+
+        def _range(min=None, max=None):
+            def _validate(val):
+                if min is not None and val < min:
+                    raise Invalid(f"Value {val} < {min}")
+                if max is not None and val > max:
+                    raise Invalid(f"Value {val} > {max}")
+                return val
+
+            return _validate
+
         class _Schema:
             def __init__(self, spec: dict) -> None:
                 self._spec = spec
@@ -236,6 +390,10 @@ def _install_ha_stubs() -> None:
                         if validator_fn is str:
                             if not isinstance(val, str):
                                 raise Invalid(f"Field '{key}' must be str")
+                            out[key] = val
+                        elif validator_fn is bool:
+                            if not isinstance(val, bool):
+                                raise Invalid(f"Field '{key}' must be bool")
                             out[key] = val
                         elif callable(validator_fn):
                             out[key] = validator_fn(val)
@@ -255,6 +413,8 @@ def _install_ha_stubs() -> None:
         vol_mod.Required = _required
         vol_mod.All = _all
         vol_mod.In = _in
+        vol_mod.Coerce = _coerce
+        vol_mod.Range = _range
         vol_mod.Schema = _Schema
         sys.modules["voluptuous"] = vol_mod
 
@@ -277,14 +437,27 @@ def _load_pkg_stub() -> None:
 _load_pkg_stub()
 
 from custom_components.schwirl import (  # noqa: E402
+    config_flow,
     const,
     http_api,
     presence,
+    security,
     services,
     storage,
     validator,
     websocket_api,
 )
+
+_INIT_SPEC = importlib.util.spec_from_file_location(
+    "custom_components.schwirl._init_module",
+    REPO_ROOT / "custom_components" / "schwirl" / "__init__.py",
+    submodule_search_locations=[str(REPO_ROOT / "custom_components" / "schwirl")],
+)
+assert _INIT_SPEC is not None and _INIT_SPEC.loader is not None
+schwirl_init = importlib.util.module_from_spec(_INIT_SPEC)
+schwirl_init.__package__ = "custom_components.schwirl"
+sys.modules["custom_components.schwirl._init_module"] = schwirl_init
+_INIT_SPEC.loader.exec_module(schwirl_init)
 from homeassistant.core import HomeAssistant  # noqa: E402
 import voluptuous as vol  # noqa: E402
 
@@ -1081,9 +1254,13 @@ class TestSchwirlPresence(unittest.TestCase):
 
 
 class _FakeWsConnection:
-    def __init__(self) -> None:
+    def __init__(self, user=None) -> None:
+        self.user = user
         self.results: list[tuple[int, dict]] = []
         self.errors: list[tuple[int, str, str]] = []
+
+    def context(self, msg: dict) -> dict:
+        return {"user_id": getattr(self.user, "id", None), "msg_id": msg.get("id")}
 
     def send_result(self, msg_id: int, result: dict) -> None:
         self.results.append((msg_id, result))
@@ -1191,7 +1368,7 @@ class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
             self.assertEqual([], conn.errors)
             self.assertEqual(1, len(conn.results))
             _, res = conn.results[0]
-            self.assertEqual("0.5.0", res["integration_version"])
+            self.assertEqual("0.6.0", res["integration_version"])
             self.assertEqual(const.INTEGRATION_VERSION, res["integration_version"])
             self.assertEqual([], res["calendar_entities"])
             self.assertEqual([], res["waste_sensor_candidates"])
@@ -1380,7 +1557,7 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(const.VERSION, manifest["version"])
         self.assertEqual(const.INTEGRATION_VERSION, manifest["version"])
-        self.assertEqual("0.5.0", manifest["version"])
+        self.assertEqual("0.6.0", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
 
@@ -1495,6 +1672,586 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertIn("Send Test Companion Alert", i18n_js)
         self.assertIn("Calendar & Waste", i18n_js)
         self.assertIn("Kalender & Müllabfuhr", i18n_js)
+
+
+def _extract_dashboard_i18n_translations(i18n_path: Path) -> dict[str, dict[str, str]]:
+    text = i18n_path.read_text(encoding="utf-8")
+    match = re.search(
+        r"export\s+const\s+DASHBOARD_TRANSLATIONS\s*=\s*(\{.*?\});",
+        text,
+        flags=re.DOTALL,
+    )
+    if not match:
+        raise AssertionError(
+            "Could not locate `export const DASHBOARD_TRANSLATIONS = {...};` in dashboard-i18n.js"
+        )
+    return json.loads(match.group(1))
+
+
+class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
+    def test_pin_hashing_verification_and_rate_limiter(self) -> None:
+        encoded_a = security.hash_pin("1234")
+        encoded_b = security.hash_pin("1234")
+        self.assertTrue(encoded_a.startswith("pbkdf2_sha256$200000$"))
+        self.assertNotEqual(encoded_a, encoded_b)
+        self.assertTrue(security.verify_pin("1234", encoded_a))
+        self.assertFalse(security.verify_pin("4321", encoded_a))
+        self.assertFalse(security.verify_pin("", encoded_a))
+        self.assertFalse(security.verify_pin("1234", "invalid$hash"))
+        self.assertFalse(security.verify_pin("1234", "sha1$100$aa$bb"))
+
+        for bad_pin in ("123", "1" * 13, "12 34", "1234\n", 1234):
+            with self.assertRaises(ValueError):
+                security.hash_pin(bad_pin)  # type: ignore[arg-type]
+
+        now = [100.0]
+        limiter = security.PinRateLimiter(
+            max_attempts=const.PIN_MAX_ATTEMPTS,
+            lockout_seconds=const.PIN_LOCKOUT_SECONDS,
+            time_fn=lambda: now[0],
+        )
+        key = ("u_kids", "kids-tablet")
+        for _ in range(const.PIN_MAX_ATTEMPTS - 1):
+            self.assertEqual(0, limiter.record_failure(key))
+            self.assertFalse(limiter.is_locked(key))
+        self.assertEqual(const.PIN_LOCKOUT_SECONDS, limiter.record_failure(key))
+        self.assertTrue(limiter.is_locked(key))
+        self.assertEqual(60, limiter.locked_seconds(key))
+
+        now[0] += 30.0
+        self.assertEqual(30, limiter.locked_seconds(key))
+        now[0] += 30.0
+        self.assertEqual(0, limiter.locked_seconds(key))
+        self.assertFalse(limiter.is_locked(key))
+
+        limiter.record_failure(key)
+        limiter.record_success(key)
+        self.assertEqual(0, limiter.record_failure(key))
+
+    def test_user_isolation_and_default_profile_bypass_prevention(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["kiosk_pin_hash"] = security.hash_pin("9999")
+        cfg["default_profile"] = "hallway-main"  # unrestricted profile
+        cfg["profiles"][0]["allowed_ha_users"] = []  # hallway-main: unrestricted
+        cfg["profiles"][1]["allowed_ha_users"] = ["u_parent"]  # kitchen-mid: parent only
+        cfg["profiles"][2]["allowed_ha_users"] = ["u_kids", "KidsName"]  # bedroom-mini: kids
+        cfg["profiles"][2]["enforce_entity_scope"] = True
+        cfg["profiles"][2]["kiosk_pin_hash"] = security.hash_pin("1111")
+
+        admin = types.SimpleNamespace(id="u_admin", name="Admin", is_admin=True)
+        kids_by_id = types.SimpleNamespace(id="u_kids", name="Different", is_admin=False)
+        kids_by_name = types.SimpleNamespace(id="u_other", name="kidsname", is_admin=False)
+        guest = types.SimpleNamespace(id="u_guest", name="Guest", is_admin=False)
+
+        admin_filtered = security.filter_config_for_user(cfg, admin)
+        self.assertEqual(3, len(admin_filtered["profiles"]))
+        self.assertEqual("hallway-main", admin_filtered["default_profile"])
+
+        for kids_user in (kids_by_id, kids_by_name):
+            kids_filtered = security.filter_config_for_user(cfg, kids_user)
+            self.assertEqual(
+                ["bedroom-mini"],
+                [p["device_id"] for p in kids_filtered["profiles"]],
+            )
+            # Critical: must NOT fall back to unrestricted default_profile ("hallway-main")
+            self.assertIsNone(kids_filtered["default_profile"])
+
+        guest_filtered = security.filter_config_for_user(cfg, guest)
+        self.assertEqual(["hallway-main"], [p["device_id"] for p in guest_filtered["profiles"]])
+        self.assertEqual("hallway-main", guest_filtered["default_profile"])
+
+        # strip_internal_fields_for_android removes all web/security fields
+        android_cfg = http_api.resolve_served_config(cfg, HomeAssistant())
+        self.assertNotIn("kiosk_pin_hash", android_cfg)
+        self.assertNotIn("has_global_pin", android_cfg)
+        for prof in android_cfg["profiles"]:
+            self.assertNotIn("allowed_ha_users", prof)
+            self.assertNotIn("enforce_entity_scope", prof)
+            self.assertNotIn("kiosk_pin_hash", prof)
+            self.assertNotIn("has_pin", prof)
+        self.assertNotIn("allowed_ha_users", android_cfg["default_profile"])
+
+        # prepare_bootstrap_payload replaces hashes with booleans & preserves isolation fields
+        boot_kids = security.prepare_bootstrap_payload(cfg, kids_by_id, HomeAssistant())
+        self.assertTrue(boot_kids["has_global_pin"])
+        self.assertNotIn("kiosk_pin_hash", boot_kids)
+        self.assertIsNone(boot_kids["default_profile"])
+        self.assertEqual(1, len(boot_kids["profiles"]))
+        self.assertTrue(boot_kids["profiles"][0]["has_pin"])
+        self.assertNotIn("kiosk_pin_hash", boot_kids["profiles"][0])
+        self.assertEqual(["u_kids", "KidsName"], boot_kids["profiles"][0]["allowed_ha_users"])
+        self.assertTrue(boot_kids["profiles"][0]["enforce_entity_scope"])
+
+    def test_validator_validates_allowed_ha_users_and_enforce_entity_scope(self) -> None:
+        cfg = storage.build_default_config()
+        cfg["has_global_pin"] = True
+        cfg["profiles"][0]["allowed_ha_users"] = ["u_kids", "Alice"]
+        cfg["profiles"][0]["enforce_entity_scope"] = True
+        cfg["profiles"][0]["has_pin"] = False
+        report_ok = validator.validate_config(cfg)
+        self.assertTrue(report_ok.is_valid, f"Unexpected errors: {report_ok.errors}")
+
+        bad = storage.build_default_config()
+        bad["profiles"][0]["allowed_ha_users"] = "u_kids"
+        bad["profiles"][1]["allowed_ha_users"] = ["valid", "   ", 42]
+        bad["profiles"][0]["enforce_entity_scope"] = "yes"
+        report_bad = validator.validate_config(bad)
+        self.assertFalse(report_bad.is_valid)
+        items = {(item["path"], item["code"]) for item in report_bad.error_items}
+        self.assertIn(("profiles[0].allowed_ha_users", "must_be_list"), items)
+        self.assertIn(("profiles[1].allowed_ha_users[1]", "must_be_non_empty_string"), items)
+        self.assertIn(("profiles[1].allowed_ha_users[2]", "must_be_non_empty_string"), items)
+        self.assertIn(("profiles[0].enforce_entity_scope", "must_be_boolean"), items)
+
+    def test_http_api_strips_internal_fields_and_filters_by_hass_user(self) -> None:
+        class _ReqWithUser(dict):
+            def __init__(self, headers, hass_user) -> None:
+                super().__init__(hass_user=hass_user)
+                self.headers = headers
+
+        async def _run_clean() -> None:
+            hass = HomeAssistant()
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            cfg = store.config
+            cfg["kiosk_pin_hash"] = security.hash_pin("4321")
+            cfg["profiles"][1]["allowed_ha_users"] = ["u_kids"]
+            cfg["profiles"][1]["enforce_entity_scope"] = True
+            cfg["profiles"][1]["kiosk_pin_hash"] = security.hash_pin("5678")
+            self.assertTrue((await store.async_save(cfg)).is_valid)
+
+            view = http_api.SchwirlConfigView(store, hass)
+            resp_anon = await view.get(types.SimpleNamespace(headers={}))
+            body_anon = json.loads(resp_anon.text)
+            self.assertNotIn("kiosk_pin_hash", body_anon)
+            for p in body_anon["profiles"]:
+                self.assertNotIn("kiosk_pin_hash", p)
+                self.assertNotIn("allowed_ha_users", p)
+                self.assertNotIn("enforce_entity_scope", p)
+
+            kids = types.SimpleNamespace(id="u_kids", name="Kids", is_admin=False)
+            resp_kids = await view.get(_ReqWithUser({}, kids))
+            body_kids = json.loads(resp_kids.text)
+            self.assertEqual(["kitchen-mid"], [p["device_id"] for p in body_kids["profiles"]])
+            self.assertIsNone(body_kids["default_profile"])
+
+        asyncio.run(_run_clean())
+
+    def test_websocket_pin_set_verify_users_and_save_preservation(self) -> None:
+        async def _run() -> None:
+            websocket_api._PIN_RATE_LIMITER.reset()
+            hass = HomeAssistant()
+            hass.auth.set_users(
+                [
+                    types.SimpleNamespace(id="u_admin", name="Sam", is_admin=True, is_active=True, system_generated=False),
+                    types.SimpleNamespace(id="u_kids", name="Kids", is_admin=False, is_active=True, system_generated=False),
+                    types.SimpleNamespace(id="u_disabled", name="Old", is_admin=False, is_active=False, system_generated=False),
+                    types.SimpleNamespace(id="u_sys", name="Supervisor", is_admin=True, is_active=True, system_generated=True),
+                ]
+            )
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {"entry_1": {"store": store, "presence": tracker}}
+
+            admin = types.SimpleNamespace(id="u_admin", name="Sam", is_admin=True)
+            conn = _FakeWsConnection(user=admin)
+
+            # Users list filters out inactive & system-generated users
+            await websocket_api.ws_users_list(hass, conn, {"id": 1, "type": "schwirl/users/list"})
+            _, users_res = conn.results[-1]
+            self.assertEqual(
+                [
+                    {"id": "u_admin", "name": "Sam", "is_admin": True},
+                    {"id": "u_kids", "name": "Kids", "is_admin": False},
+                ],
+                users_res["users"],
+            )
+
+            # Verify PIN before configured -> configured=False
+            websocket_api.ws_verify_pin(hass, conn, {"id": 2, "type": "schwirl/verify_pin", "pin": "1234"})
+            self.assertEqual({"valid": False, "locked_seconds": 0, "configured": False}, conn.results[-1][1])
+
+            # Invalid short PIN rejected
+            await websocket_api.ws_pin_set(hass, conn, {"id": 3, "type": "schwirl/pin/set", "pin": "12"})
+            self.assertEqual("invalid_pin", conn.errors[-1][1])
+
+            # Set global PIN and per-profile PIN
+            await websocket_api.ws_pin_set(hass, conn, {"id": 4, "type": "schwirl/pin/set", "pin": "1234"})
+            self.assertEqual(
+                {"ok": True, "has_global_pin": True, "device_id": None, "has_pin": True},
+                conn.results[-1][1],
+            )
+            await websocket_api.ws_pin_set(
+                hass,
+                conn,
+                {"id": 5, "type": "schwirl/pin/set", "pin": "5678", "device_id": "bedroom-mini"},
+            )
+            self.assertEqual(
+                {"ok": True, "has_global_pin": True, "device_id": "bedroom-mini", "has_pin": True},
+                conn.results[-1][1],
+            )
+
+            # ws_config_get strips hashes and exposes booleans
+            websocket_api.ws_config_get(hass, conn, {"id": 6, "type": "schwirl/config/get"})
+            cfg_res = conn.results[-1][1]["config"]
+            self.assertNotIn("kiosk_pin_hash", cfg_res)
+            self.assertTrue(cfg_res["has_global_pin"])
+            self.assertFalse(cfg_res["profiles"][0]["has_pin"])
+            self.assertTrue(cfg_res["profiles"][2]["has_pin"])
+
+            # Saving edited config from Configurator MUST preserve stored PIN hashes
+            edited = cfg_res
+            edited["profiles"][0]["display_name"] = "Hallway Renamed"
+            await websocket_api.ws_config_save(
+                hass,
+                conn,
+                {"id": 7, "type": "schwirl/config/save", "config": edited},
+            )
+            save_res = conn.results[-1][1]
+            self.assertTrue(save_res["saved"])
+            self.assertNotIn("kiosk_pin_hash", save_res["config"])
+            self.assertTrue(save_res["config"]["has_global_pin"])
+            self.assertTrue(save_res["config"]["profiles"][2]["has_pin"])
+            self.assertIn("kiosk_pin_hash", store.config)
+            self.assertIn("kiosk_pin_hash", store.config["profiles"][2])
+
+            # Profile PIN takes precedence over global PIN for bedroom-mini; hallway-main uses global
+            websocket_api.ws_verify_pin(
+                hass, conn, {"id": 8, "type": "schwirl/verify_pin", "pin": "5678", "device_id": "bedroom-mini"}
+            )
+            self.assertTrue(conn.results[-1][1]["valid"])
+            websocket_api.ws_verify_pin(
+                hass, conn, {"id": 9, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "bedroom-mini"}
+            )
+            self.assertFalse(conn.results[-1][1]["valid"])
+            websocket_api.ws_verify_pin(
+                hass, conn, {"id": 10, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "hallway-main"}
+            )
+            self.assertTrue(conn.results[-1][1]["valid"])
+
+            # Rate limiting after 5 failures on hallway-main
+            for idx in range(5):
+                websocket_api.ws_verify_pin(
+                    hass, conn, {"id": 20 + idx, "type": "schwirl/verify_pin", "pin": "0000", "device_id": "hallway-main"}
+                )
+            self.assertFalse(conn.results[-1][1]["valid"])
+            self.assertGreater(conn.results[-1][1]["locked_seconds"], 0)
+            # Even correct PIN is blocked while locked out
+            websocket_api.ws_verify_pin(
+                hass, conn, {"id": 30, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "hallway-main"}
+            )
+            self.assertFalse(conn.results[-1][1]["valid"])
+            self.assertGreater(conn.results[-1][1]["locked_seconds"], 0)
+
+            # Clear global PIN
+            await websocket_api.ws_pin_set(hass, conn, {"id": 31, "type": "schwirl/pin/set", "pin": ""})
+            self.assertFalse(conn.results[-1][1]["has_global_pin"])
+            self.assertNotIn("kiosk_pin_hash", store.config)
+            tracker.stop()
+
+        asyncio.run(_run())
+
+    def test_websocket_dashboard_bootstrap_and_call_service_scope_enforcement(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [types.SimpleNamespace(entry_id="ma_live_01", title="Music Assistant", disabled_by=None)],
+            )
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            cfg = store.config
+            cfg["kiosk_pin_hash"] = security.hash_pin("4444")
+            cfg["profiles"][0]["allowed_ha_users"] = []  # hallway-main
+            cfg["profiles"][2]["allowed_ha_users"] = ["u_kids"]  # bedroom-mini
+            cfg["profiles"][2]["enforce_entity_scope"] = True
+            cfg["profiles"][2]["pages"][0]["tiles"].append(
+                {
+                    "type": "light",
+                    "id": "kids_lamp",
+                    "label": "Kids Lamp",
+                    "entity_id": "light.kids_lamp",
+                    "column_span": 1,
+                }
+            )
+            cfg["profiles"][2]["pages"][0]["tiles"].append(
+                {
+                    "type": "media",
+                    "id": "kids_speaker",
+                    "label": "Kids Speaker",
+                    "entity_id": "media_player.kids_room",
+                    "group_members": ["media_player.kids_bath"],
+                    "column_span": 1,
+                }
+            )
+            self.assertTrue((await store.async_save(cfg)).is_valid)
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {"entry_1": {"store": store, "presence": tracker}}
+
+            kids = types.SimpleNamespace(id="u_kids", name="Kids", is_admin=False)
+            kids_conn = _FakeWsConnection(user=kids)
+
+            # Bootstrap filters profiles, suppresses default_profile fallback, strips hashes
+            websocket_api.ws_dashboard_bootstrap(
+                hass, kids_conn, {"id": 1, "type": "schwirl/dashboard/bootstrap"}
+            )
+            boot = kids_conn.results[-1][1]
+            self.assertTrue(boot["has_global_pin"])
+            self.assertEqual(const.INTEGRATION_VERSION, boot["integration_version"])
+            self.assertEqual({"id": "u_kids", "name": "Kids", "is_admin": False}, boot["user"])
+            self.assertEqual(["bedroom-mini"], [p["device_id"] for p in boot["config"]["profiles"]])
+            self.assertIsNone(boot["config"]["default_profile"])
+            self.assertNotIn("kiosk_pin_hash", boot["config"])
+
+            # Allowed entity in kids profile succeeds
+            hass.services.next_response = {"ok": True}
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 2,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": "light.kids_lamp"},
+                    "service_data": {"brightness_pct": 80},
+                    "return_response": True,
+                },
+            )
+            self.assertEqual({"response": {"ok": True}}, kids_conn.results[-1][1])
+            self.assertEqual("light", hass.services.calls[-1]["domain"])
+            self.assertEqual({"entity_id": "light.kids_lamp"}, hass.services.calls[-1]["target"])
+
+            # Out-of-scope entity switch.kitchen_oven is BLOCKED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 3,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "switch",
+                    "service": "turn_on",
+                    "target": {"entity_id": "switch.kitchen_oven"},
+                },
+            )
+            self.assertEqual((3, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # Wildcard "all" is BLOCKED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 4,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "light",
+                    "service": "turn_off",
+                    "target": {"entity_id": "all"},
+                },
+            )
+            self.assertEqual((4, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # Area target bypass & out-of-scope group_members are BLOCKED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 5,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "light",
+                    "service": "turn_off",
+                    "target": {"area_id": "kitchen"},
+                },
+            )
+            self.assertEqual((5, "unauthorized"), kids_conn.errors[-1][:2])
+
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 6,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "media_player",
+                    "service": "join",
+                    "target": {"entity_id": "media_player.kids_room"},
+                    "service_data": {"group_members": ["media_player.master_bedroom"]},
+                },
+            )
+            self.assertEqual((6, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # Inaccessible profile hallway-main is BLOCKED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 7,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "hallway-main",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": "light.hallway"},
+                },
+            )
+            self.assertEqual((7, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # Safe Music Assistant read/search services succeed with matching MA entry
+            hass.services.next_response = {"items": ["Track 1"]}
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 8,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "music_assistant",
+                    "service": "search",
+                    "service_data": {"name": "Lullaby", "config_entry_id": "ma_live_01"},
+                    "return_response": True,
+                },
+            )
+            self.assertEqual({"response": {"items": ["Track 1"]}}, kids_conn.results[-1][1])
+
+            # Unauthorized MA config_entry_id is BLOCKED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 9,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "music_assistant",
+                    "service": "get_library",
+                    "service_data": {"config_entry_id": "rogue_ma_entry"},
+                    "return_response": True,
+                },
+            )
+            self.assertEqual((9, "unauthorized"), kids_conn.errors[-1][:2])
+            tracker.stop()
+
+        asyncio.run(_run())
+
+    def test_config_flow_and_dashboard_panel_registration_lifecycle(self) -> None:
+        async def _run() -> None:
+            flow = config_flow.SchwirlConfigFlow()
+            form = await flow.async_step_user(None)
+            self.assertEqual("form", form["type"])
+            created = await flow.async_step_user(
+                {
+                    const.CONF_SHOW_SIDEBAR_PANEL: True,
+                    const.CONF_SHOW_DASHBOARD_PANEL: False,
+                    const.CONF_OFFLINE_TIMEOUT_SECONDS: 120,
+                }
+            )
+            self.assertEqual("create_entry", created["type"])
+            self.assertFalse(created["options"][const.CONF_SHOW_DASHBOARD_PANEL])
+
+            entry = sys.modules["homeassistant.config_entries"].ConfigEntry(
+                entry_id="entry_dash",
+                options={
+                    const.CONF_SHOW_SIDEBAR_PANEL: True,
+                    const.CONF_SHOW_DASHBOARD_PANEL: True,
+                    const.CONF_OFFLINE_TIMEOUT_SECONDS: 90,
+                },
+            )
+            opt_flow = config_flow.SchwirlConfigFlow.async_get_options_flow(entry)
+            opt_form = await opt_flow.async_step_init(None)
+            self.assertEqual("form", opt_form["type"])
+            opt_saved = await opt_flow.async_step_init(
+                {
+                    const.CONF_SHOW_SIDEBAR_PANEL: True,
+                    const.CONF_SHOW_DASHBOARD_PANEL: False,
+                    const.CONF_OFFLINE_TIMEOUT_SECONDS: 90,
+                }
+            )
+            self.assertFalse(opt_saved["data"][const.CONF_SHOW_DASHBOARD_PANEL])
+
+            hass = HomeAssistant()
+            ok = await schwirl_init.async_setup_entry(hass, entry)
+            self.assertTrue(ok)
+            panel_urls = {p["frontend_url_path"]: p for p in hass.registered_panels}
+            self.assertIn(const.PANEL_URL_PATH, panel_urls)
+            self.assertIn(const.DASHBOARD_PANEL_URL_PATH, panel_urls)
+            self.assertTrue(panel_urls[const.PANEL_URL_PATH]["require_admin"])
+            self.assertFalse(panel_urls[const.DASHBOARD_PANEL_URL_PATH]["require_admin"])
+            self.assertIn(
+                f"{const.STATIC_FRONTEND_URL}/dashboard/schwirl-dashboard.js?v={const.VERSION}",
+                panel_urls[const.DASHBOARD_PANEL_URL_PATH]["module_url"],
+            )
+
+            unloaded = await schwirl_init.async_unload_entry(hass, entry)
+            self.assertTrue(unloaded)
+            self.assertIn(const.PANEL_URL_PATH, hass.removed_panels)
+            self.assertIn(const.DASHBOARD_PANEL_URL_PATH, hass.removed_panels)
+
+        asyncio.run(_run())
+
+    def test_dashboard_i18n_and_es_module_exports_static_checks(self) -> None:
+        dashboard_dir = REPO_ROOT / "custom_components" / "schwirl" / "frontend" / "dashboard"
+        if not dashboard_dir.exists():
+            self.skipTest("frontend/dashboard directory not created yet")
+
+        dash_i18n_path = dashboard_dir / "dashboard-i18n.js"
+        if dash_i18n_path.exists():
+            translations = _extract_dashboard_i18n_translations(dash_i18n_path)
+            self.assertEqual({"en", "de"}, set(translations.keys()))
+            en_dict = translations["en"]
+            de_dict = translations["de"]
+            self.assertEqual(
+                set(en_dict.keys()),
+                set(de_dict.keys()),
+                f"Dashboard i18n mismatch: {set(en_dict.keys()) ^ set(de_dict.keys())}",
+            )
+            placeholder_re = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+            for key, en_val in en_dict.items():
+                self.assertTrue(isinstance(en_val, str) and en_val.strip(), f"Empty EN key {key}")
+                self.assertTrue(isinstance(de_dict[key], str) and de_dict[key].strip(), f"Empty DE key {key}")
+                self.assertEqual(
+                    set(placeholder_re.findall(en_val)),
+                    set(placeholder_re.findall(de_dict[key])),
+                    f"Placeholder mismatch for dashboard key '{key}'",
+                )
+
+        js_files = sorted(dashboard_dir.glob("*.js"))
+        export_re = re.compile(
+            r"export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+        )
+        named_export_re = re.compile(r"export\s*\{([^}]+)\}")
+        import_re = re.compile(r'import\s*\{([^}]+)\}\s*from\s*["\'](\./[^"\']+)["\']')
+
+        exports_by_file: dict[str, set[str]] = {}
+        for js_path in js_files:
+            src = js_path.read_text(encoding="utf-8")
+            self.assertNotIn("onclick=", src.lower(), f"Inline onclick= found in {js_path.name}")
+            exported = set(export_re.findall(src))
+            for block in named_export_re.findall(src):
+                for part in block.split(","):
+                    sym = part.strip().split(" as ")[-1].strip()
+                    if sym:
+                        exported.add(sym)
+            exports_by_file[js_path.name] = exported
+
+        for js_path in js_files:
+            src = js_path.read_text(encoding="utf-8")
+            for symbols_raw, rel_target in import_re.findall(src):
+                target_path = (js_path.parent / rel_target).resolve()
+                if not target_path.exists():
+                    continue
+                target_exports = exports_by_file.get(target_path.name, set())
+                for part in symbols_raw.split(","):
+                    sym = part.strip().split(" as ")[0].strip()
+                    if sym:
+                        self.assertIn(
+                            sym,
+                            target_exports,
+                            f"{js_path.name} imports '{sym}' from {rel_target}, which does not export it",
+                        )
 
 
 if __name__ == "__main__":

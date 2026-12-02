@@ -10,8 +10,10 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_OFFLINE_TIMEOUT_SECONDS,
+    CONF_SHOW_DASHBOARD_PANEL,
     CONF_SHOW_SIDEBAR_PANEL,
     DEFAULT_OFFLINE_TIMEOUT_SECONDS,
+    DEFAULT_SHOW_DASHBOARD_PANEL,
     DEFAULT_SHOW_SIDEBAR_PANEL,
     DOMAIN,
     MAX_OFFLINE_TIMEOUT_SECONDS,
@@ -41,6 +43,9 @@ class SchwirlConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_SHOW_SIDEBAR_PANEL: user_input.get(
                         CONF_SHOW_SIDEBAR_PANEL, DEFAULT_SHOW_SIDEBAR_PANEL
                     ),
+                    CONF_SHOW_DASHBOARD_PANEL: user_input.get(
+                        CONF_SHOW_DASHBOARD_PANEL, DEFAULT_SHOW_DASHBOARD_PANEL
+                    ),
                     CONF_OFFLINE_TIMEOUT_SECONDS: user_input.get(
                         CONF_OFFLINE_TIMEOUT_SECONDS, DEFAULT_OFFLINE_TIMEOUT_SECONDS
                     ),
@@ -52,6 +57,10 @@ class SchwirlConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(
                     CONF_SHOW_SIDEBAR_PANEL,
                     default=DEFAULT_SHOW_SIDEBAR_PANEL,
+                ): bool,
+                vol.Optional(
+                    CONF_SHOW_DASHBOARD_PANEL,
+                    default=DEFAULT_SHOW_DASHBOARD_PANEL,
                 ): bool,
                 vol.Optional(
                     CONF_OFFLINE_TIMEOUT_SECONDS,
@@ -88,12 +97,16 @@ class SchwirlOptionsFlow(OptionsFlow):
         current_sidebar = self._config_entry.options.get(
             CONF_SHOW_SIDEBAR_PANEL, DEFAULT_SHOW_SIDEBAR_PANEL
         )
+        current_dashboard = self._config_entry.options.get(
+            CONF_SHOW_DASHBOARD_PANEL, DEFAULT_SHOW_DASHBOARD_PANEL
+        )
         current_timeout = self._config_entry.options.get(
             CONF_OFFLINE_TIMEOUT_SECONDS, DEFAULT_OFFLINE_TIMEOUT_SECONDS
         )
         schema = vol.Schema(
             {
                 vol.Optional(CONF_SHOW_SIDEBAR_PANEL, default=current_sidebar): bool,
+                vol.Optional(CONF_SHOW_DASHBOARD_PANEL, default=current_dashboard): bool,
                 vol.Optional(CONF_OFFLINE_TIMEOUT_SECONDS, default=current_timeout): vol.All(
                     vol.Coerce(int),
                     vol.Range(min=MIN_OFFLINE_TIMEOUT_SECONDS, max=MAX_OFFLINE_TIMEOUT_SECONDS),

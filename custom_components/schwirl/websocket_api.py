@@ -19,8 +19,26 @@ from .const import (
 )
 from .http_api import get_active_music_assistant_entries
 from .presence import SchwirlPresenceTracker
+from .security import (
+    PinRateLimiter,
+    filter_config_for_user,
+    hash_pin,
+    merge_preserved_pin_hashes,
+    prepare_bootstrap_payload,
+    profile_allowed_entity_ids,
+    replace_pin_hashes_with_flags,
+    user_has_explicit_restricted_assignment,
+    verify_pin,
+)
 from .storage import SchwirlConfigStore, build_default_config
 from .validator import validate_config
+
+_PIN_RATE_LIMITER = PinRateLimiter()
+
+
+def _accept_any(value: Any) -> Any:
+    """Voluptuous schema validator accepting any JSON value including None."""
+    return value
 
 
 def async_register_websocket_commands(hass: HomeAssistant) -> None:
@@ -34,6 +52,11 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_panels_list)
     websocket_api.async_register_command(hass, ws_test_doorbell)
     websocket_api.async_register_command(hass, ws_test_reload)
+    websocket_api.async_register_command(hass, ws_dashboard_bootstrap)
+    websocket_api.async_register_command(hass, ws_dashboard_call_service)
+    websocket_api.async_register_command(hass, ws_verify_pin)
+    websocket_api.async_register_command(hass, ws_users_list)
+    websocket_api.async_register_command(hass, ws_pin_set)
     hass.data[f"{DOMAIN}_ws_registered"] = True
 
 
@@ -172,13 +195,13 @@ def ws_config_get(
 
     store: SchwirlConfigStore = runtime["store"]
     presence: SchwirlPresenceTracker = runtime["presence"]
-    config = store.config
-    report = validate_config(config, known_entity_ids=_known_entity_ids(hass))
+    sanitized_config = replace_pin_hashes_with_flags(store.config)
+    report = validate_config(sanitized_config, known_entity_ids=_known_entity_ids(hass))
     connection.send_result(
         msg["id"],
         {
             "integration_version": INTEGRATION_VERSION,
-            "config": config,
+            "config": sanitized_config,
             "etag": store.etag,
             "api_config_path": API_CONFIG_PATH,
             "validation": report.as_dict(),
@@ -229,8 +252,9 @@ async def ws_config_save(
     store: SchwirlConfigStore = runtime["store"]
     presence: SchwirlPresenceTracker = runtime["presence"]
 
+    candidate = merge_preserved_pin_hashes(msg["config"], store.config)
     report = await store.async_save(
-        msg["config"],
+        candidate,
         known_entity_ids=_known_entity_ids(hass),
     )
     if not report.is_valid:
@@ -262,7 +286,7 @@ async def ws_config_save(
         msg["id"],
         {
             "saved": True,
-            "config": store.config,
+            "config": replace_pin_hashes_with_flags(store.config),
             "etag": store.etag,
             "validation": report.as_dict(),
         },
@@ -294,7 +318,7 @@ async def ws_config_reset(
         msg["id"],
         {
             "saved": report.is_valid,
-            "config": store.config,
+            "config": replace_pin_hashes_with_flags(store.config),
             "etag": store.etag,
             "validation": report.as_dict(),
         },
@@ -388,3 +412,424 @@ def ws_test_reload(
     }
     hass.bus.async_fire(EVENT_CONFIG_UPDATED, payload)
     connection.send_result(msg["id"], {"pushed": True, "payload": payload})
+
+
+def _extract_entity_ids(container: dict[str, Any]) -> tuple[list[str], bool]:
+    """Extract entity_id strings from a dict (str or list[str]). Returns (ids, is_valid)."""
+    if "entity_id" not in container or container["entity_id"] is None:
+        return [], True
+    raw = container["entity_id"]
+    if isinstance(raw, str):
+        return [raw.strip()], True
+    if isinstance(raw, (list, tuple)):
+        extracted: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                return [], False
+            extracted.append(item.strip())
+        return extracted, True
+    return [], False
+
+
+def _validate_scoped_service_call(
+    hass: HomeAssistant,
+    raw_config: dict[str, Any],
+    profile: dict[str, Any],
+    device_id: str,
+    domain: str,
+    service: str,
+    service_data: dict[str, Any],
+    target: dict[str, Any],
+) -> str | None:
+    """Return an error reason if the service call violates profile entity scope, else None."""
+    if any(key in target for key in ("area_id", "device_id", "floor_id", "label_id")):
+        return "Area, device, floor, and label targets are not permitted under entity scope."
+
+    target_entities, target_ok = _extract_entity_ids(target)
+    data_entities, data_ok = _extract_entity_ids(service_data)
+    if not target_ok or not data_ok:
+        return "Invalid entity_id target."
+
+    entity_ids = target_entities + data_entities
+    group_members_raw = service_data.get("group_members")
+    if group_members_raw is not None:
+        if isinstance(group_members_raw, str):
+            entity_ids.append(group_members_raw.strip())
+        elif isinstance(group_members_raw, (list, tuple)) and all(
+            isinstance(item, str) for item in group_members_raw
+        ):
+            entity_ids.extend(item.strip() for item in group_members_raw)
+        else:
+            return "Invalid group_members target."
+
+    if entity_ids:
+        allowed_entities = profile_allowed_entity_ids(profile, raw_config)
+        for eid in entity_ids:
+            if not eid or eid.lower() == "all" or eid not in allowed_entities:
+                return f"Entity '{eid}' is not allowed for profile '{device_id}'."
+        return None
+
+    if domain == "music_assistant" and service in ("get_library", "search"):
+        ma_cfg = raw_config.get("music_assistant")
+        if isinstance(ma_cfg, dict) and ma_cfg.get("enabled", True) is False:
+            return "Music Assistant integration is disabled in Schwirl config."
+        supplied_entry_id = service_data.get("config_entry_id")
+        if supplied_entry_id is None:
+            supplied_entry_id = target.get("config_entry_id")
+        if supplied_entry_id is not None:
+            if not isinstance(supplied_entry_id, str) or not supplied_entry_id.strip():
+                return "Invalid Music Assistant config_entry_id."
+            valid_entry_ids = {
+                entry["entry_id"] for entry in get_active_music_assistant_entries(hass)
+            }
+            configured_entry_id = (
+                ma_cfg.get("config_entry_id") if isinstance(ma_cfg, dict) else None
+            )
+            if isinstance(configured_entry_id, str) and configured_entry_id.strip():
+                valid_entry_ids.add(configured_entry_id.strip())
+            if supplied_entry_id.strip() not in valid_entry_ids:
+                return "Music Assistant config_entry_id is not authorized."
+        return None
+
+    return "Service call requires an allowed entity_id target."
+
+
+@websocket_api.websocket_command({vol.Required("type"): "schwirl/dashboard/bootstrap"})
+@callback
+def ws_dashboard_bootstrap(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return user-filtered, PIN-sanitized Schwirl config for the Web Dashboard."""
+    runtime = _get_runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    store: SchwirlConfigStore = runtime["store"]
+    ha_user = getattr(connection, "user", None)
+    prepared_config = prepare_bootstrap_payload(store.config, ha_user, hass)
+    user_payload = {
+        "id": (str(getattr(ha_user, "id", "") or "").strip() or None)
+        if ha_user is not None
+        else None,
+        "name": (str(getattr(ha_user, "name", "") or "").strip() or None)
+        if ha_user is not None
+        else None,
+        "is_admin": bool(getattr(ha_user, "is_admin", False)) if ha_user is not None else False,
+    }
+    connection.send_result(
+        msg["id"],
+        {
+            "config": prepared_config,
+            "has_global_pin": bool(prepared_config.get("has_global_pin", False)),
+            "music_assistant_entries": get_active_music_assistant_entries(hass),
+            "integration_version": INTEGRATION_VERSION,
+            "user": user_payload,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/dashboard/call_service",
+        vol.Required("device_id"): str,
+        vol.Required("domain"): str,
+        vol.Required("service"): str,
+        vol.Optional("service_data"): dict,
+        vol.Optional("target"): dict,
+        vol.Optional("return_response", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_dashboard_call_service(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Execute a Home Assistant service call scoped to an accessible Schwirl profile."""
+    runtime = _get_runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    device_id = msg["device_id"].strip()
+    domain = msg["domain"].strip().lower()
+    service = msg["service"].strip().lower()
+    if not device_id or not domain or not service:
+        connection.send_error(
+            msg["id"],
+            "invalid_format",
+            "device_id, domain, and service must be non-empty strings.",
+        )
+        return
+
+    store: SchwirlConfigStore = runtime["store"]
+    raw_config = store.config
+    ha_user = getattr(connection, "user", None)
+    filtered = filter_config_for_user(raw_config, ha_user)
+    profile = next(
+        (
+            p
+            for p in filtered.get("profiles", [])
+            if isinstance(p, dict)
+            and isinstance(p.get("device_id"), str)
+            and p["device_id"].strip() == device_id
+        ),
+        None,
+    )
+    if profile is None:
+        connection.send_error(
+            msg["id"],
+            "unauthorized",
+            f"Profile '{device_id}' is not accessible for the current user.",
+        )
+        return
+
+    is_admin = bool(getattr(ha_user, "is_admin", False)) if ha_user is not None else False
+    is_restricted = (not is_admin) and user_has_explicit_restricted_assignment(raw_config, ha_user)
+    enforce_scope = bool(profile.get("enforce_entity_scope", False)) or is_restricted
+
+    service_data = dict(msg.get("service_data") or {})
+    target = dict(msg.get("target") or {})
+    if enforce_scope:
+        error_reason = _validate_scoped_service_call(
+            hass,
+            raw_config,
+            profile,
+            device_id,
+            domain,
+            service,
+            service_data,
+            target,
+        )
+        if error_reason is not None:
+            connection.send_error(msg["id"], "unauthorized", error_reason)
+            return
+
+    context = connection.context(msg) if hasattr(connection, "context") else None
+    try:
+        result = await hass.services.async_call(
+            domain,
+            service,
+            service_data,
+            target=target or None,
+            blocking=True,
+            context=context,
+            return_response=bool(msg.get("return_response", False)),
+        )
+    except Exception as err:
+        connection.send_error(msg["id"], "service_call_failed", str(err))
+        return
+
+    connection.send_result(msg["id"], {"response": result})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/verify_pin",
+        vol.Required("pin"): str,
+        vol.Optional("device_id"): _accept_any,
+    }
+)
+@callback
+def ws_verify_pin(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Verify a kiosk unlock PIN against profile or global PBKDF2 hash with rate limiting."""
+    runtime = _get_runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    store: SchwirlConfigStore = runtime["store"]
+    raw_config = store.config
+    device_id_raw = msg.get("device_id")
+    device_id = (
+        device_id_raw.strip()
+        if isinstance(device_id_raw, str) and device_id_raw.strip()
+        else None
+    )
+
+    target_hash: str | None = None
+    if device_id is not None:
+        for profile in raw_config.get("profiles", []):
+            if (
+                isinstance(profile, dict)
+                and isinstance(profile.get("device_id"), str)
+                and profile["device_id"].strip() == device_id
+            ):
+                p_hash = profile.get("kiosk_pin_hash")
+                if isinstance(p_hash, str) and p_hash.strip():
+                    target_hash = p_hash
+                break
+    if target_hash is None:
+        g_hash = raw_config.get("kiosk_pin_hash")
+        if isinstance(g_hash, str) and g_hash.strip():
+            target_hash = g_hash
+
+    if target_hash is None:
+        connection.send_result(
+            msg["id"],
+            {"valid": False, "locked_seconds": 0, "configured": False},
+        )
+        return
+
+    ha_user = getattr(connection, "user", None)
+    user_key = (str(getattr(ha_user, "id", "") or "").strip() if ha_user is not None else "") or "anon"
+    rate_key = (user_key, device_id or "global")
+
+    locked = _PIN_RATE_LIMITER.locked_seconds(rate_key)
+    if locked > 0:
+        connection.send_result(
+            msg["id"],
+            {"valid": False, "locked_seconds": locked, "configured": True},
+        )
+        return
+
+    if verify_pin(msg["pin"], target_hash):
+        _PIN_RATE_LIMITER.record_success(rate_key)
+        connection.send_result(
+            msg["id"],
+            {"valid": True, "locked_seconds": 0, "configured": True},
+        )
+        return
+
+    locked_now = _PIN_RATE_LIMITER.record_failure(rate_key)
+    connection.send_result(
+        msg["id"],
+        {"valid": False, "locked_seconds": locked_now, "configured": True},
+    )
+
+
+@websocket_api.websocket_command({vol.Required("type"): "schwirl/users/list"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_users_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return active non-system Home Assistant users for profile room isolation."""
+    auth = getattr(hass, "auth", None)
+    raw_users = (
+        await auth.async_get_users()
+        if auth is not None and hasattr(auth, "async_get_users")
+        else []
+    )
+    users: list[dict[str, Any]] = []
+    for user_obj in raw_users:
+        if not getattr(user_obj, "is_active", True):
+            continue
+        if getattr(user_obj, "system_generated", False):
+            continue
+        user_id = str(getattr(user_obj, "id", "") or "").strip()
+        if not user_id:
+            continue
+        raw_name = getattr(user_obj, "name", None)
+        users.append(
+            {
+                "id": user_id,
+                "name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else user_id,
+                "is_admin": bool(getattr(user_obj, "is_admin", False)),
+            }
+        )
+    users.sort(key=lambda item: (not item["is_admin"], item["name"].lower(), item["id"]))
+    connection.send_result(msg["id"], {"users": users})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "schwirl/pin/set",
+        vol.Required("pin"): _accept_any,
+        vol.Optional("device_id"): _accept_any,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_pin_set(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Set or clear the global or per-profile kiosk PIN hash atomically."""
+    runtime = _get_runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_loaded", "Schwirl integration is not loaded.")
+        return
+
+    pin_raw = msg.get("pin")
+    device_id_raw = msg.get("device_id")
+    device_id = (
+        device_id_raw.strip()
+        if isinstance(device_id_raw, str) and device_id_raw.strip()
+        else None
+    )
+
+    new_hash: str | None
+    if pin_raw is None or (isinstance(pin_raw, str) and pin_raw == ""):
+        new_hash = None
+    elif not isinstance(pin_raw, str):
+        connection.send_error(msg["id"], "invalid_pin", "PIN must be a string or null.")
+        return
+    else:
+        try:
+            new_hash = hash_pin(pin_raw)
+        except ValueError as err:
+            connection.send_error(msg["id"], "invalid_pin", str(err))
+            return
+
+    store: SchwirlConfigStore = runtime["store"]
+    candidate = store.config
+    target_has_pin = False
+    if device_id is not None:
+        matched_profile = next(
+            (
+                p
+                for p in candidate.get("profiles", [])
+                if isinstance(p, dict)
+                and isinstance(p.get("device_id"), str)
+                and p["device_id"].strip() == device_id
+            ),
+            None,
+        )
+        if matched_profile is None:
+            connection.send_error(
+                msg["id"],
+                "profile_not_found",
+                f"Profile '{device_id}' was not found.",
+            )
+            return
+        if new_hash is None:
+            matched_profile.pop("kiosk_pin_hash", None)
+            target_has_pin = False
+        else:
+            matched_profile["kiosk_pin_hash"] = new_hash
+            target_has_pin = True
+    else:
+        if new_hash is None:
+            candidate.pop("kiosk_pin_hash", None)
+        else:
+            candidate["kiosk_pin_hash"] = new_hash
+
+    report = await store.async_save(candidate, known_entity_ids=_known_entity_ids(hass))
+    if not report.is_valid:
+        connection.send_error(msg["id"], "save_failed", "; ".join(report.errors))
+        return
+
+    has_global_pin = bool(
+        isinstance(store.config.get("kiosk_pin_hash"), str)
+        and store.config["kiosk_pin_hash"].strip()
+    )
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "has_global_pin": has_global_pin,
+            "device_id": device_id,
+            "has_pin": target_has_pin if device_id is not None else has_global_pin,
+        },
+    )

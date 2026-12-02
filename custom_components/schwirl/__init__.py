@@ -12,8 +12,14 @@ from homeassistant.core import HomeAssistant
 
 from .const import (
     CONF_OFFLINE_TIMEOUT_SECONDS,
+    CONF_SHOW_DASHBOARD_PANEL,
     CONF_SHOW_SIDEBAR_PANEL,
+    DASHBOARD_PANEL_ICON,
+    DASHBOARD_PANEL_TITLE,
+    DASHBOARD_PANEL_URL_PATH,
+    DASHBOARD_PANEL_WEBCOMPONENT,
     DEFAULT_OFFLINE_TIMEOUT_SECONDS,
+    DEFAULT_SHOW_DASHBOARD_PANEL,
     DEFAULT_SHOW_SIDEBAR_PANEL,
     DOMAIN,
     NAME,
@@ -48,6 +54,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "store": store,
         "presence": presence,
         "panel_registered": False,
+        "dashboard_panel_registered": False,
     }
 
     if not hass.data.get(f"{DOMAIN}_http_registered"):
@@ -81,6 +88,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         hass.data[DOMAIN][entry.entry_id]["panel_registered"] = True
 
+    show_dashboard = bool(
+        entry.options.get(CONF_SHOW_DASHBOARD_PANEL, DEFAULT_SHOW_DASHBOARD_PANEL)
+    )
+    if show_dashboard:
+        await panel_custom.async_register_panel(
+            hass,
+            frontend_url_path=DASHBOARD_PANEL_URL_PATH,
+            webcomponent_name=DASHBOARD_PANEL_WEBCOMPONENT,
+            sidebar_title=DASHBOARD_PANEL_TITLE,
+            sidebar_icon=DASHBOARD_PANEL_ICON,
+            module_url=f"{STATIC_FRONTEND_URL}/dashboard/schwirl-dashboard.js?v={VERSION}",
+            require_admin=False,
+            config={"version": VERSION},
+        )
+        hass.data[DOMAIN][entry.entry_id]["dashboard_panel_registered"] = True
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
@@ -100,6 +123,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         presence.stop()
         if runtime.get("panel_registered"):
             frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        if runtime.get("dashboard_panel_registered"):
+            frontend.async_remove_panel(hass, DASHBOARD_PANEL_URL_PATH)
 
     if not hass.data.get(DOMAIN):
         async_unregister_services(hass)

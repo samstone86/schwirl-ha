@@ -6,6 +6,7 @@
         "description": "Enable the authenticated /api/schwirl/config endpoint, visual sidebar configurator, push reload, and live wall-panel presence sensors.",
         "data": {
           "show_sidebar_panel": "Show Schwirl configurator in sidebar (admin only)",
+          "show_dashboard_panel": "Show Schwirl Dashboard in sidebar",
           "offline_timeout_seconds": "Panel offline watchdog timeout (seconds)"
         }
       }
@@ -21,6 +22,7 @@
         "description": "Adjust sidebar configurator visibility and the offline watchdog timeout for your wall panels.",
         "data": {
           "show_sidebar_panel": "Show Schwirl configurator in sidebar (admin only)",
+          "show_dashboard_panel": "Show Schwirl Dashboard in sidebar",
           "offline_timeout_seconds": "Panel offline watchdog timeout (seconds)"
         }
       }

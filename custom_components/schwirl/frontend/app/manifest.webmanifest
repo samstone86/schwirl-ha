@@ -1,0 +1,19 @@
+{
+  "name": "Schwirl Dashboard",
+  "short_name": "Schwirl",
+  "description": "Material 3 Expressive Home Assistant wall & tablet dashboard",
+  "start_url": "/schwirl_panel/app/",
+  "scope": "/schwirl_panel/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0D1115",
+  "theme_color": "#0E6377",
+  "icons": [
+    {
+      "src": "/schwirl_panel/app/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

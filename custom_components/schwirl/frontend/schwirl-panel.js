@@ -65,6 +65,15 @@ class SchwirlConfigPanel extends HTMLElement {
       warning_items: [],
     };
     this._presence = {};
+    this._haUsers = [];
+    this._hasGlobalPin = false;
+    this._profileHasPinByDevice = {};
+    this._globalPinInput = "";
+    this._globalPinError = "";
+    this._globalPinBusy = false;
+    this._profilePinInputs = {};
+    this._profilePinErrors = {};
+    this._profilePinBusy = {};
     this._musicAssistantEntries = [];
     this._calendarEntities = [];
     this._wasteSensorCandidates = [];
@@ -88,9 +97,57 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _versionLabel() {
-    const raw = this._integrationVersion || this._panel?.config?.version || "";
-    if (!raw) return "";
+    const raw = this._integrationVersion || this._panel?.config?.version || "0.6.0";
     return raw.startsWith("v") ? raw : `v${raw}`;
+  }
+
+  _sanitizeConfigForSave(config) {
+    if (!config || typeof config !== "object") return config;
+    const copy = JSON.parse(JSON.stringify(config));
+    delete copy.has_global_pin;
+    delete copy.kiosk_pin_hash;
+    if (copy.default_profile && typeof copy.default_profile === "object") {
+      delete copy.default_profile.has_pin;
+      delete copy.default_profile.kiosk_pin_hash;
+    }
+    if (Array.isArray(copy.profiles)) {
+      copy.profiles.forEach((profile) => {
+        if (profile && typeof profile === "object") {
+          delete profile.has_pin;
+          delete profile.kiosk_pin_hash;
+        }
+      });
+    }
+    return copy;
+  }
+
+  _syncPinFlagsFromConfig(config, topLevelHasGlobalPin = undefined, preserveExisting = false) {
+    if (typeof topLevelHasGlobalPin === "boolean") {
+      this._hasGlobalPin = topLevelHasGlobalPin;
+    } else if (typeof config?.has_global_pin === "boolean") {
+      this._hasGlobalPin = config.has_global_pin;
+    } else if (!preserveExisting) {
+      this._hasGlobalPin = false;
+    }
+    const nextMap = preserveExisting ? { ...this._profileHasPinByDevice } : {};
+    if (Array.isArray(config?.profiles)) {
+      config.profiles.forEach((profile) => {
+        if (profile?.device_id && typeof profile.has_pin === "boolean") {
+          nextMap[profile.device_id] = profile.has_pin;
+        }
+      });
+    }
+    this._profileHasPinByDevice = nextMap;
+    if (this._config && typeof this._config === "object") {
+      this._config.has_global_pin = this._hasGlobalPin;
+      if (Array.isArray(this._config.profiles)) {
+        this._config.profiles.forEach((profile) => {
+          if (profile?.device_id) {
+            profile.has_pin = Boolean(this._profileHasPinByDevice[profile.device_id]);
+          }
+        });
+      }
+    }
   }
 
   set hass(hass) {
@@ -127,12 +184,16 @@ class SchwirlConfigPanel extends HTMLElement {
     this._loading = true;
     this._render();
     try {
-      const result = await this._hass.callWS({ type: "schwirl/config/get" });
+      const [result, usersResult] = await Promise.all([
+        this._hass.callWS({ type: "schwirl/config/get" }),
+        this._hass.callWS({ type: "schwirl/users/list" }).catch(() => ({ users: [] })),
+      ]);
       if (result.integration_version) {
         this._integrationVersion = String(result.integration_version);
       }
       this._config = result.config;
-      this._rawJsonDraft = JSON.stringify(this._config, null, 2);
+      this._syncPinFlagsFromConfig(result.config, result.has_global_pin, false);
+      this._rawJsonDraft = JSON.stringify(this._sanitizeConfigForSave(this._config), null, 2);
       this._etag = result.etag || "";
       this._apiPath = result.api_config_path || "/api/schwirl/config";
       this._validation = result.validation || {
@@ -143,6 +204,7 @@ class SchwirlConfigPanel extends HTMLElement {
         warning_items: [],
       };
       this._presence = result.presence || {};
+      this._haUsers = Array.isArray(usersResult?.users) ? usersResult.users : [];
       this._musicAssistantEntries = Array.isArray(result.music_assistant_entries)
         ? result.music_assistant_entries
         : [];
@@ -170,7 +232,7 @@ class SchwirlConfigPanel extends HTMLElement {
     try {
       this._validation = await this._hass.callWS({
         type: "schwirl/config/validate",
-        config: this._config,
+        config: this._sanitizeConfigForSave(this._config),
       });
     } catch (err) {
       const msg = String(err?.message || err);
@@ -202,14 +264,15 @@ class SchwirlConfigPanel extends HTMLElement {
     try {
       const res = await this._hass.callWS({
         type: "schwirl/config/save",
-        config: this._config,
+        config: this._sanitizeConfigForSave(this._config),
       });
       this._validation = res.validation || this._validation;
       if (!res.saved) {
         this._showToast(this._t("toast.validation_failed"), true);
       } else {
         this._config = res.config;
-        this._rawJsonDraft = JSON.stringify(this._config, null, 2);
+        this._syncPinFlagsFromConfig(res.config, res.has_global_pin, true);
+        this._rawJsonDraft = JSON.stringify(this._sanitizeConfigForSave(this._config), null, 2);
         this._etag = res.etag || this._etag;
         this._dirty = false;
         this._showToast(this._t("toast.saved_and_pushed"));
@@ -284,7 +347,8 @@ class SchwirlConfigPanel extends HTMLElement {
     try {
       const res = await this._hass.callWS({ type: "schwirl/config/reset" });
       this._config = res.config;
-      this._rawJsonDraft = JSON.stringify(this._config, null, 2);
+      this._syncPinFlagsFromConfig(res.config, res.has_global_pin, false);
+      this._rawJsonDraft = JSON.stringify(this._sanitizeConfigForSave(this._config), null, 2);
       this._etag = res.etag || "";
       this._validation = res.validation || {
         is_valid: true,
@@ -306,9 +370,136 @@ class SchwirlConfigPanel extends HTMLElement {
     }
   }
 
+  _isValidPinInput(pin) {
+    return (
+      typeof pin === "string" &&
+      pin.length >= 4 &&
+      pin.length <= 12 &&
+      /^[\x21-\x7E]{4,12}$/.test(pin)
+    );
+  }
+
+  async _setPin(rawPin, deviceId = null) {
+    if (!this._hass) return;
+    const isClear = rawPin === null || rawPin === "";
+    if (deviceId !== null && !String(deviceId).trim()) {
+      const errMsg = this._t("pin.error.missing_device");
+      this._profilePinErrors[""] = errMsg;
+      this._showToast(errMsg, true);
+      return;
+    }
+    if (!isClear && !this._isValidPinInput(rawPin)) {
+      const errMsg = this._t("pin.error.invalid_format");
+      if (deviceId) {
+        this._profilePinErrors[deviceId] = errMsg;
+      } else {
+        this._globalPinError = errMsg;
+      }
+      this._showToast(errMsg, true);
+      return;
+    }
+
+    if (deviceId) {
+      this._profilePinBusy[deviceId] = true;
+      this._profilePinErrors[deviceId] = "";
+    } else {
+      this._globalPinBusy = true;
+      this._globalPinError = "";
+    }
+    this._render();
+
+    try {
+      const payload = {
+        type: "schwirl/pin/set",
+        pin: isClear ? null : rawPin,
+      };
+      if (deviceId) {
+        payload.device_id = deviceId;
+      }
+      const res = await this._hass.callWS(payload);
+      if (typeof res?.has_global_pin === "boolean") {
+        this._hasGlobalPin = res.has_global_pin;
+        if (this._config) {
+          this._config.has_global_pin = res.has_global_pin;
+        }
+      } else if (!deviceId) {
+        this._hasGlobalPin = !isClear;
+        if (this._config) {
+          this._config.has_global_pin = !isClear;
+        }
+      }
+
+      if (deviceId) {
+        const nextHasPin = typeof res?.has_pin === "boolean" ? res.has_pin : !isClear;
+        this._profileHasPinByDevice[deviceId] = nextHasPin;
+        const prof = (this._config?.profiles || []).find((p) => p.device_id === deviceId);
+        if (prof) {
+          prof.has_pin = nextHasPin;
+        }
+        this._profilePinInputs[deviceId] = "";
+        this._showToast(
+          this._t(isClear ? "toast.pin_profile_cleared" : "toast.pin_profile_set", { deviceId })
+        );
+      } else {
+        this._globalPinInput = "";
+        this._showToast(
+          this._t(isClear ? "toast.pin_global_cleared" : "toast.pin_global_set")
+        );
+      }
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      if (deviceId) {
+        this._profilePinErrors[deviceId] = errMsg;
+      } else {
+        this._globalPinError = errMsg;
+      }
+      this._showToast(this._t("toast.pin_failed", { error: errMsg }), true);
+    } finally {
+      if (deviceId) {
+        this._profilePinBusy[deviceId] = false;
+      } else {
+        this._globalPinBusy = false;
+      }
+      this._render();
+    }
+  }
+
+  async _copyKioskUrl(deviceId) {
+    const path = `/schwirl_panel/app/?device_id=${encodeURIComponent(deviceId || "")}&lock=1`;
+    const origin =
+      typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : "";
+    const fullUrl = origin ? `${origin}${path}` : path;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(fullUrl);
+        this._showToast(this._t("toast.kiosk_url_copied"));
+        return;
+      }
+      const textarea = document.createElement("textarea");
+      textarea.value = fullUrl;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      if (copied) {
+        this._showToast(this._t("toast.kiosk_url_copied"));
+      } else {
+        this._showToast(this._t("toast.kiosk_url_copy_failed"), true);
+      }
+    } catch (_err) {
+      this._showToast(this._t("toast.kiosk_url_copy_failed"), true);
+    }
+  }
+
   _exportJson() {
     if (!this._config) return;
-    const blob = new Blob([JSON.stringify(this._config, null, 2)], {
+    const cleanConfig = this._sanitizeConfigForSave(this._config);
+    const blob = new Blob([JSON.stringify(cleanConfig, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
@@ -321,7 +512,7 @@ class SchwirlConfigPanel extends HTMLElement {
 
   _markDirty() {
     this._dirty = true;
-    this._rawJsonDraft = JSON.stringify(this._config, null, 2);
+    this._rawJsonDraft = JSON.stringify(this._sanitizeConfigForSave(this._config), null, 2);
     this._validateDraft().then(() => this._render());
   }
 
@@ -503,8 +694,14 @@ class SchwirlConfigPanel extends HTMLElement {
           padding: 9px 15px; border-radius: 12px; border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
           background: transparent; color: var(--primary-text-color, #f1f5f9);
           cursor: pointer; font-weight: 600; font-size: 13px;
+          text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
         }
         .btn:hover { background: rgba(255,255,255,0.06); }
+        .btn.subtle {
+          color: var(--secondary-text-color, #cbd5e1);
+          border-color: var(--divider-color, rgba(255,255,255,0.1));
+          background: rgba(255,255,255,0.03);
+        }
         .btn.primary {
           background: var(--schwirl-accent); color: var(--schwirl-accent-text); border-color: transparent;
         }
@@ -681,6 +878,33 @@ class SchwirlConfigPanel extends HTMLElement {
         .preview-cal-bar {
           width: 3px; height: 13px; border-radius: 2px; flex-shrink: 0;
         }
+        .user-check-grid {
+          display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px;
+        }
+        .user-check-pill {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 5px 10px; border-radius: 999px;
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
+          background: var(--primary-background-color, #111417);
+          color: var(--primary-text-color, #f1f5f9);
+          font-size: 12px; font-weight: 600; cursor: pointer;
+        }
+        .user-check-pill input[type="checkbox"] {
+          width: 14px; height: 14px; accent-color: var(--schwirl-accent); cursor: pointer; margin: 0;
+        }
+        .user-role-tag {
+          padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+          background: rgba(233,169,75,0.18); color: var(--schwirl-accent);
+        }
+        .inline-error {
+          margin: 6px 0 0; font-size: 12px; font-weight: 600; color: #f87171;
+        }
+        .kiosk-url-row {
+          display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px;
+        }
+        .kiosk-url-code {
+          word-break: break-all;
+        }
       </style>
 
       ${renderEntityDatalist("dl-all", this._hass, null)}
@@ -711,6 +935,7 @@ class SchwirlConfigPanel extends HTMLElement {
             ${this._renderLanguageSwitch()}
             ${statusBadge}
             ${this._dirty ? `<span class="badge warn">${escapeHtml(this._t("header.status.unsaved"))}</span>` : ""}
+            <a class="btn subtle" id="btn-open-dashboard" href="/schwirl-dashboard">${escapeHtml(this._t("header.btn.open_dashboard"))}</a>
             <button class="btn" id="btn-refresh">${escapeHtml(this._t("header.btn.refresh"))}</button>
             <button class="btn" id="btn-push">${escapeHtml(this._t("header.btn.push_reload"))}</button>
             <button class="btn" id="btn-export">${escapeHtml(this._t("header.btn.export_json"))}</button>
@@ -790,6 +1015,119 @@ class SchwirlConfigPanel extends HTMLElement {
     }
   }
 
+  _renderProfileWebIsolationSection(p, idx) {
+    const devId = p.device_id || "";
+    const allowedList = Array.isArray(p.allowed_ha_users)
+      ? p.allowed_ha_users.map((u) => String(u).trim()).filter(Boolean)
+      : [];
+    const knownUsers = this._haUsers || [];
+    const unknownAllowed = allowedList.filter(
+      (entry) =>
+        !knownUsers.some(
+          (u) => entry === u.id || entry.toLowerCase() === String(u.name || "").toLowerCase()
+        )
+    );
+
+    const userCheckboxesHtml =
+      knownUsers.length || unknownAllowed.length
+        ? `<div class="user-check-grid">
+            ${knownUsers
+              .map((user) => {
+                const checked = allowedList.some(
+                  (entry) =>
+                    entry === user.id ||
+                    entry.toLowerCase() === String(user.name || "").toLowerCase()
+                );
+                return `
+                  <label class="user-check-pill">
+                    <input type="checkbox" data-prof-user-check="${idx}" data-user-val="${escapeHtml(user.id)}" ${checked ? "checked" : ""} />
+                    <span>${escapeHtml(user.name || user.id)}</span>
+                    ${user.is_admin ? `<span class="user-role-tag">${escapeHtml(this._t("profiles.web.admin_tag"))}</span>` : ""}
+                  </label>
+                `;
+              })
+              .join("")}
+            ${unknownAllowed
+              .map(
+                (unknownId) => `
+                  <label class="user-check-pill">
+                    <input type="checkbox" data-prof-user-check="${idx}" data-user-val="${escapeHtml(unknownId)}" checked />
+                    <span>${escapeHtml(unknownId)} (${escapeHtml(this._t("profiles.web.unknown_user"))})</span>
+                  </label>
+                `
+              )
+              .join("")}
+          </div>`
+        : `<p class="hint" style="margin: 0 0 6px;">${escapeHtml(this._t("profiles.web.no_users"))}</p>`;
+
+    const hasProfilePin = Boolean(p.has_pin ?? this._profileHasPinByDevice[devId]);
+    const pinInputVal = this._profilePinInputs[devId] || "";
+    const pinError = this._profilePinErrors[devId] || "";
+    const pinBusy = Boolean(this._profilePinBusy[devId]);
+    const encodedDevId = encodeURIComponent(devId);
+    const kioskUrl = `/schwirl_panel/app/?device_id=${encodedDevId}&lock=1`;
+    const previewUrl = `/schwirl_panel/app/?device_id=${encodedDevId}`;
+
+    return `
+      <div class="sub-section" style="margin-top: 12px;">
+        <h3>${escapeHtml(this._t("profiles.web.heading"))}</h3>
+
+        <div class="field" style="margin-bottom: 10px;">
+          <label>${escapeHtml(this._t("profiles.web.allowed_users"))}</label>
+          ${userCheckboxesHtml}
+          <p class="hint" style="margin-top: 0;">${escapeHtml(this._t("profiles.web.allowed_users_hint"))}</p>
+        </div>
+
+        <div style="margin-bottom: 12px;">
+          <label class="toggle-row">
+            <input type="checkbox" data-prof-bool="enforce_entity_scope" data-idx="${idx}" ${p.enforce_entity_scope === true ? "checked" : ""} />
+            <span>${escapeHtml(this._t("profiles.web.enforce_scope"))}</span>
+          </label>
+          <p class="hint">${escapeHtml(this._t("profiles.web.enforce_scope_hint"))}</p>
+        </div>
+
+        <div class="field" style="margin-bottom: 10px;">
+          <div class="tile-head" style="margin-bottom: 6px;">
+            <label style="margin: 0;">${escapeHtml(this._t("profiles.web.pin_heading"))}</label>
+            <span class="badge ${hasProfilePin ? "ok" : "offline"}">
+              ${escapeHtml(this._t(hasProfilePin ? "profiles.web.pin_configured" : "profiles.web.pin_inherits"))}
+            </span>
+          </div>
+          <div class="row">
+            <input
+              type="password"
+              minlength="4"
+              maxlength="12"
+              autocomplete="new-password"
+              style="flex: 1; min-width: 140px;"
+              data-prof-pin-input="${escapeHtml(devId)}"
+              data-idx="${idx}"
+              value="${escapeHtml(pinInputVal)}"
+              placeholder="${escapeHtml(this._t("profiles.web.pin_placeholder"))}"
+              ${pinBusy ? "disabled" : ""}
+            />
+            <button type="button" class="btn sm primary" data-prof-pin-set="${idx}" ${pinBusy || !devId ? "disabled" : ""}>
+              ${escapeHtml(pinBusy ? this._t("theme.security.saving") : this._t("theme.security.btn_set_pin"))}
+            </button>
+            <button type="button" class="btn sm danger" data-prof-pin-clear="${idx}" ${pinBusy || !hasProfilePin || !devId ? "disabled" : ""}>
+              ${escapeHtml(this._t("theme.security.btn_clear_pin"))}
+            </button>
+          </div>
+          ${pinError ? `<p class="inline-error">${escapeHtml(pinError)}</p>` : ""}
+        </div>
+
+        <div class="field" style="margin-bottom: 0;">
+          <label>${escapeHtml(this._t("profiles.web.kiosk_url_label"))}</label>
+          <div class="kiosk-url-row">
+            <code class="kiosk-url-code">${escapeHtml(kioskUrl)}</code>
+            <button type="button" class="btn sm" data-copy-kiosk-url="${escapeHtml(devId)}">${escapeHtml(this._t("profiles.web.btn_copy_url"))}</button>
+            <a class="btn sm" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(this._t("profiles.web.btn_open_preview"))}</a>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   _renderProfilesTab() {
     const profiles = this._config.profiles || [];
     const cards = profiles
@@ -841,7 +1179,8 @@ class SchwirlConfigPanel extends HTMLElement {
                 <input type="number" min="10" data-prof-field="idle_timeout_seconds" data-idx="${idx}" value="${p.idle_timeout_seconds ?? 120}" />
               </div>
             </div>
-            <p style="margin:6px 0 0; font-size:12px; color: var(--secondary-text-color, #9aa4b2);">
+            ${this._renderProfileWebIsolationSection(p, idx)}
+            <p style="margin:10px 0 0; font-size:12px; color: var(--secondary-text-color, #9aa4b2);">
               ${escapeHtml(this._t("profiles.android_setup"))} <code>${escapeHtml(this._apiPath)}</code> • ${escapeHtml(this._t("profiles.device_id_label"))} <code>${escapeHtml(p.device_id)}</code>
               ${pres.last_seen ? ` • ${escapeHtml(this._t("presence.last_seen", { timestamp: pres.last_seen }))}` : ""}
             </p>
@@ -1683,7 +2022,41 @@ class SchwirlConfigPanel extends HTMLElement {
           ? `<span class="badge warn">${escapeHtml(this._t("theme.ma.status_many", { count: maEntries.length }))}</span>`
           : `<span class="badge offline">${escapeHtml(this._t("theme.ma.status_none"))}</span>`;
 
+    const hasGlobalPin = Boolean(this._config?.has_global_pin ?? this._hasGlobalPin);
+
     return `
+      <div class="card">
+        <div class="tile-head">
+          <h2>${escapeHtml(this._t("theme.security.heading"))}</h2>
+          <span class="badge ${hasGlobalPin ? "ok" : "offline"}" id="global-pin-status-badge">
+            ${escapeHtml(this._t(hasGlobalPin ? "theme.security.configured" : "theme.security.not_configured"))}
+          </span>
+        </div>
+        <p class="hint" style="margin: 0 0 12px;">${escapeHtml(this._t("theme.security.hint"))}</p>
+        <div class="row" style="align-items: flex-end;">
+          <div class="field" style="flex: 1; min-width: 220px; margin-bottom: 0;">
+            <label>${escapeHtml(this._t("theme.security.field_pin"))}</label>
+            <input
+              type="password"
+              id="global-pin-input"
+              minlength="4"
+              maxlength="12"
+              autocomplete="new-password"
+              value="${escapeHtml(this._globalPinInput)}"
+              placeholder="${escapeHtml(this._t("theme.security.placeholder_pin"))}"
+              ${this._globalPinBusy ? "disabled" : ""}
+            />
+          </div>
+          <button type="button" class="btn primary" id="btn-global-pin-set" ${this._globalPinBusy ? "disabled" : ""}>
+            ${escapeHtml(this._globalPinBusy ? this._t("theme.security.saving") : this._t("theme.security.btn_set_pin"))}
+          </button>
+          <button type="button" class="btn danger" id="btn-global-pin-clear" ${this._globalPinBusy || !hasGlobalPin ? "disabled" : ""}>
+            ${escapeHtml(this._t("theme.security.btn_clear_pin"))}
+          </button>
+        </div>
+        ${this._globalPinError ? `<p class="inline-error">${escapeHtml(this._globalPinError)}</p>` : ""}
+      </div>
+
       <div class="card">
         <div class="tile-head">
           <h2>${escapeHtml(this._t("theme.ma.heading"))}</h2>
@@ -1816,6 +2189,14 @@ class SchwirlConfigPanel extends HTMLElement {
       })
     );
 
+    r.getElementById("btn-open-dashboard")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (window.top && window.top !== window) {
+        window.top.location.assign("/schwirl-dashboard");
+      } else {
+        window.open("/schwirl-dashboard", "_self");
+      }
+    });
     r.getElementById("btn-refresh")?.addEventListener("click", () => this._loadFromBackend());
     r.getElementById("btn-push")?.addEventListener("click", () => this._pushReload());
     r.getElementById("btn-export")?.addEventListener("click", () => this._exportJson());
@@ -1873,6 +2254,64 @@ class SchwirlConfigPanel extends HTMLElement {
         p[f] = f.endsWith("_seconds") ? Number(el.value) : el.value.trim();
         this._markDirty();
       })
+    );
+    r.querySelectorAll("[data-prof-bool]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const p = this._config.profiles[Number(el.dataset.idx)];
+        if (!p) return;
+        p[el.dataset.profBool] = Boolean(el.checked);
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-prof-user-check]").forEach((el) =>
+      el.addEventListener("change", () => {
+        const idx = Number(el.dataset.profUserCheck);
+        const p = this._config.profiles[idx];
+        if (!p) return;
+        const selected = Array.from(
+          r.querySelectorAll(`[data-prof-user-check="${idx}"]:checked`)
+        )
+          .map((box) => box.dataset.userVal?.trim())
+          .filter(Boolean);
+        p.allowed_ha_users = selected;
+        this._markDirty();
+      })
+    );
+    r.querySelectorAll("[data-prof-pin-input]").forEach((el) => {
+      el.addEventListener("input", () => {
+        const devId = el.dataset.profPinInput || "";
+        this._profilePinInputs[devId] = el.value;
+        if (this._profilePinErrors[devId]) {
+          this._profilePinErrors[devId] = "";
+        }
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const p = this._config.profiles[Number(el.dataset.idx)];
+          if (p) this._setPin(el.value, p.device_id);
+        }
+      });
+    });
+    r.querySelectorAll("[data-prof-pin-set]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.profPinSet);
+        const p = this._config.profiles[idx];
+        if (!p) return;
+        const inputVal = this._profilePinInputs[p.device_id] || "";
+        this._setPin(inputVal, p.device_id);
+      })
+    );
+    r.querySelectorAll("[data-prof-pin-clear]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.profPinClear);
+        const p = this._config.profiles[idx];
+        if (!p) return;
+        this._setPin(null, p.device_id);
+      })
+    );
+    r.querySelectorAll("[data-copy-kiosk-url]").forEach((btn) =>
+      btn.addEventListener("click", () => this._copyKioskUrl(btn.dataset.copyKioskUrl || ""))
     );
 
     // Pages & tiles builder events
@@ -2302,6 +2741,26 @@ class SchwirlConfigPanel extends HTMLElement {
     });
     r.getElementById("btn-test-doorbell")?.addEventListener("click", () => this._testDoorbell());
     r.getElementById("btn-test-alert")?.addEventListener("click", () => this._testCompanionAlert());
+
+    // Web Kiosk & Security (Global PIN) events
+    r.getElementById("global-pin-input")?.addEventListener("input", (e) => {
+      this._globalPinInput = e.target.value;
+      if (this._globalPinError) {
+        this._globalPinError = "";
+      }
+    });
+    r.getElementById("global-pin-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this._setPin(this._globalPinInput, null);
+      }
+    });
+    r.getElementById("btn-global-pin-set")?.addEventListener("click", () => {
+      this._setPin(this._globalPinInput, null);
+    });
+    r.getElementById("btn-global-pin-clear")?.addEventListener("click", () => {
+      this._setPin(null, null);
+    });
 
     // Music Assistant Global Settings events
     r.getElementById("ma-enabled")?.addEventListener("change", (e) => {

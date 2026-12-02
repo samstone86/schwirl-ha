@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+- **Schwirl Material 3 Expressive Web Interface** (`frontend/dashboard/*` & `frontend/app/*`):
+  - **Home Assistant Sidebar Dashboard (`/schwirl-dashboard`):** Custom panel (`<schwirl-dashboard-panel>`) with Material 3 Expressive Day/Night adaptive theme (`tokens.css`), dynamic accent seed color, pill-morphing active tiles, responsive navigation rail / bottom navigation bar, and optional sidebar visibility toggle (`show_dashboard_panel`) in Config/Options flow
+  - **Standalone Fullscreen PWA (`/schwirl_panel/app/`):** Installable Progressive Web App (`index.html`, `manifest.webmanifest`, `sw.js`, `icon.svg`) with offline app-shell caching, `?device_id=...&lock=1` kiosk targeting, Screen Wake Lock, optional `schwirl_panel_heartbeat` presence reporting, Home Assistant IndieAuth OAuth2 login with token refresh, and Long-Lived Access Token (LLAT) fallback
+  - **Interactive Tiles & Detail Sheets (`tiles.js`, `modals.js`):** Full support for all 9 Schwirl tile types (`light`, `climate`, `switch`, `scene`, `media` with Music Assistant queue/library/search/presets/multi-room + standard `media_player` fallback, `camera` with snapshot + HLS/MJPEG live stream modal, `weather_clock`, `intercom_shortcut`, and `calendar` with Agenda, Month grid, and Waste Collection tabs), plus live Doorbell auto-popup (`kiosk_doorbell_ring`), `schwirl_alert` banners, numeric PIN unlock pad, and Dashboard Settings & Kiosk Lock sheet
+  - **Full EN/DE Dashboard Localization (`dashboard-i18n.js`):** 100% English and informal German ("Du") key parity across all dashboard views, sheets, PIN pad, and PWA login flows
+- **Multi-Display Room Isolation & Server-Hashed Kiosk PIN Security (`security.py`, `websocket_api.py`, `http_api.py`, `validator.py`):**
+  - `allowed_ha_users` per-profile access filtering (`filter_config_for_user`) preventing restricted non-admin users from falling back to an unrestricted `default_profile`
+  - `enforce_entity_scope` server-side enforcement in `schwirl/dashboard/call_service` rejecting out-of-scope entity targets and `"all"` wildcards while supporting scoped Music Assistant library/search calls
+  - Server-side `PBKDF2-HMAC-SHA256` (200,000 iterations) PIN hashing and constant-time verification (`schwirl/pin/set`, `schwirl/verify_pin`) with per-user/device 5-attempt / 60s rate limiting (`PinRateLimiter`) and zero raw PIN or hash exposure to clients
+  - Automatic stripping of web-only internal fields (`kiosk_pin_hash`, `allowed_ha_users`, `enforce_entity_scope`) in `/api/schwirl/config` for Schwirl Android panels and preservation of stored PIN hashes across `schwirl/config/save`
+- **Sidebar Configurator Enhancements (`frontend/schwirl-panel.js`, `frontend/i18n.js`):**
+  - Header **"Open Dashboard"** link to `/schwirl-dashboard` and dynamic `v0.6.0` version badge
+  - **Web Kiosk & Security (PIN Lock)** card in **Global Settings & Theme** for setting/clearing the Global Kiosk PIN
+  - **Web Dashboard & Room Isolation** subsection on each profile card in **Panels & Profiles** for multi-select HA user checkboxes (`schwirl/users/list` with unknown-ID preservation), `enforce_entity_scope`, per-profile PIN overrides, and Web Kiosk PWA URL copy & preview
+  - Complete EN and informal German ("Du") translation coverage in `frontend/i18n.js` with strict JSON literal formatting
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

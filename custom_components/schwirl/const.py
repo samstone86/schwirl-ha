@@ -6,7 +6,7 @@ import re
 
 DOMAIN = "schwirl"
 NAME = "Schwirl"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 INTEGRATION_VERSION = VERSION
 
 STORAGE_KEY = f"{DOMAIN}.config"
@@ -18,6 +18,10 @@ STATIC_FRONTEND_URL = "/schwirl_panel"
 PANEL_URL_PATH = "schwirl"
 PANEL_WEBCOMPONENT = "schwirl-config-panel"
 PANEL_ICON = "mdi:bird"
+DASHBOARD_PANEL_URL_PATH = "schwirl-dashboard"
+DASHBOARD_PANEL_WEBCOMPONENT = "schwirl-dashboard-panel"
+DASHBOARD_PANEL_TITLE = "Schwirl Dashboard"
+DASHBOARD_PANEL_ICON = "mdi:view-dashboard-variant"
 
 # Home Assistant Event Bus names shared with the Schwirl Android wall panels
 EVENT_CONFIG_UPDATED = "schwirl_config_updated"
@@ -28,12 +32,21 @@ EVENT_ALERT = "schwirl_alert"
 
 # Options Flow keys
 CONF_SHOW_SIDEBAR_PANEL = "show_sidebar_panel"
+CONF_SHOW_DASHBOARD_PANEL = "show_dashboard_panel"
 CONF_OFFLINE_TIMEOUT_SECONDS = "offline_timeout_seconds"
 
 DEFAULT_SHOW_SIDEBAR_PANEL = True
+DEFAULT_SHOW_DASHBOARD_PANEL = True
 DEFAULT_OFFLINE_TIMEOUT_SECONDS = 90
 MIN_OFFLINE_TIMEOUT_SECONDS = 30
 MAX_OFFLINE_TIMEOUT_SECONDS = 600
+
+# Web Kiosk PIN security & rate limiting
+PBKDF2_ITERATIONS = 200_000
+PIN_MIN_LENGTH = 4
+PIN_MAX_LENGTH = 12
+PIN_MAX_ATTEMPTS = 5
+PIN_LOCKOUT_SECONDS = 60
 
 # Validation constants mirrored 1:1 with Android ConfigValidator.kt
 ENTITY_ID_REGEX = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")

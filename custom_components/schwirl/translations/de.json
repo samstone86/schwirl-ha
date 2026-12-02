@@ -6,6 +6,7 @@
         "description": "Aktiviert den geschützten Endpoint /api/schwirl/config, den visuellen Sidebar-Konfigurator, Push-Reload und Live-Online-Sensoren für deine Wandpanels.",
         "data": {
           "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
+          "show_dashboard_panel": "Schwirl Dashboard in der Seitenleiste anzeigen",
           "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
         }
       }
@@ -21,6 +22,7 @@
         "description": "Passe die Sichtbarkeit des Sidebar-Konfigurators und das Offline-Timeout deiner Wandpanels an.",
         "data": {
           "show_sidebar_panel": "Schwirl-Konfigurator in der Seitenleiste anzeigen (nur Admins)",
+          "show_dashboard_panel": "Schwirl Dashboard in der Seitenleiste anzeigen",
           "offline_timeout_seconds": "Panel-Offline-Timeout (Sekunden)"
         }
       }

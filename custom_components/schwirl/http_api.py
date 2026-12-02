@@ -10,6 +10,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import API_CONFIG_PATH, MUSIC_ASSISTANT_DOMAIN
+from .security import filter_config_for_user, strip_internal_fields_for_android
 from .storage import SchwirlConfigStore
 
 
@@ -123,9 +124,44 @@ def _normalize_profile_for_android(profile: dict[str, Any]) -> None:
                                 sensor[opt_key] = None
 
 
+def _inject_music_assistant_entry(
+    resolved: dict[str, Any],
+    hass: HomeAssistant | None,
+) -> None:
+    """Auto-inject single active Music Assistant config_entry_id into served copy."""
+    ma = resolved.get("music_assistant")
+    if ma is not None and not isinstance(ma, dict):
+        return
+
+    enabled = True if ma is None else ma.get("enabled", True)
+    configured_id = None if ma is None else ma.get("config_entry_id")
+    is_empty_id = configured_id is None or (
+        isinstance(configured_id, str) and not configured_id.strip()
+    )
+
+    if enabled is not True or not is_empty_id:
+        return
+
+    entries = get_active_music_assistant_entries(hass)
+    if len(entries) != 1:
+        return
+
+    entry_id = entries[0]["entry_id"]
+    if ma is None:
+        resolved["music_assistant"] = {
+            "enabled": True,
+            "config_entry_id": entry_id,
+            "default_enqueue": "play",
+        }
+    else:
+        ma["config_entry_id"] = entry_id
+
+
 def resolve_served_config(
     config: dict[str, Any],
     hass: HomeAssistant | None,
+    *,
+    strip_internal: bool = True,
 ) -> dict[str, Any]:
     """Return a served copy of config normalized for Schwirl Android panels.
 
@@ -136,6 +172,8 @@ def resolve_served_config(
       object expected by Schwirl Android `DashboardConfig.defaultProfile`.
     - Zero-config `music_assistant.config_entry_id` auto-injection when enabled, blank,
       and exactly 1 active `music_assistant` config entry exists in Home Assistant.
+    - Strips internal web/security fields (`kiosk_pin_hash`, `allowed_ha_users`,
+      `enforce_entity_scope`) when `strip_internal` is True.
     """
     resolved = deepcopy(config)
 
@@ -185,32 +223,9 @@ def resolve_served_config(
     elif isinstance(default_profile, dict):
         _normalize_profile_for_android(default_profile)
 
-    ma = resolved.get("music_assistant")
-    if ma is not None and not isinstance(ma, dict):
-        return resolved
-
-    enabled = True if ma is None else ma.get("enabled", True)
-    configured_id = None if ma is None else ma.get("config_entry_id")
-    is_empty_id = configured_id is None or (
-        isinstance(configured_id, str) and not configured_id.strip()
-    )
-
-    if enabled is not True or not is_empty_id:
-        return resolved
-
-    entries = get_active_music_assistant_entries(hass)
-    if len(entries) != 1:
-        return resolved
-
-    entry_id = entries[0]["entry_id"]
-    if ma is None:
-        resolved["music_assistant"] = {
-            "enabled": True,
-            "config_entry_id": entry_id,
-            "default_enqueue": "play",
-        }
-    else:
-        ma["config_entry_id"] = entry_id
+    _inject_music_assistant_entry(resolved, hass)
+    if strip_internal:
+        return strip_internal_fields_for_android(resolved)
     return resolved
 
 
@@ -237,7 +252,16 @@ class SchwirlConfigView(HomeAssistantView):
             if isinstance(app, dict):
                 hass = app.get("hass")
 
-        served_config = resolve_served_config(self._store.config, hass)
+        hass_user = (
+            request.get("hass_user")
+            if hasattr(request, "get") and callable(request.get)
+            else getattr(request, "hass_user", None)
+        )
+        source_config = self._store.config
+        if hass_user is not None:
+            source_config = filter_config_for_user(source_config, hass_user)
+
+        served_config = resolve_served_config(source_config, hass)
         current_etag = SchwirlConfigStore.compute_etag(served_config)
         client_etag = request.headers.get("If-None-Match")
         if client_etag and client_etag.strip() == current_etag:

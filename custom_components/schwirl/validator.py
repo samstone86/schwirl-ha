@@ -696,6 +696,31 @@ def _validate_profiles(
             profile.get("dnd_entity_id"), f"{prefix}.dnd_entity_id", collector, referenced
         )
 
+        if "allowed_ha_users" in profile and profile["allowed_ha_users"] is not None:
+            allowed_users = profile["allowed_ha_users"]
+            if not isinstance(allowed_users, list):
+                collector.add_error(
+                    code="must_be_list",
+                    path=f"{prefix}.allowed_ha_users",
+                    message=f"{prefix}.allowed_ha_users must be a list.",
+                )
+            else:
+                for u_idx, user_val in enumerate(allowed_users):
+                    if not isinstance(user_val, str) or not user_val.strip():
+                        collector.add_error(
+                            code="must_be_non_empty_string",
+                            path=f"{prefix}.allowed_ha_users[{u_idx}]",
+                            message=f"{prefix}.allowed_ha_users[{u_idx}] must be a non-empty string.",
+                        )
+
+        if "enforce_entity_scope" in profile and profile["enforce_entity_scope"] is not None:
+            if not isinstance(profile["enforce_entity_scope"], bool):
+                collector.add_error(
+                    code="must_be_boolean",
+                    path=f"{prefix}.enforce_entity_scope",
+                    message=f"{prefix}.enforce_entity_scope must be a boolean.",
+                )
+
         pages = profile.get("pages")
         if not isinstance(pages, list) or len(pages) == 0:
             collector.add_error(
