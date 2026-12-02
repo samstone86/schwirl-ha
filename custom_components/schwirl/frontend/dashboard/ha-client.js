@@ -8,6 +8,7 @@ const PWA_AUTH_STORAGE_KEY = "schwirl_pwa_auth";
 const OAUTH_PENDING_STORAGE_KEY = "schwirl_pwa_oauth_pending";
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
+const SIGNED_URL_TTL_MS = 240_000;
 
 function generateRandomState() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -31,10 +32,14 @@ export class SchwirlHaClient {
     this._destroyed = false;
 
     this._states = {};
+    this._prevHassStates = null;
     this._connectionStatus = "disconnected";
     this._stateListeners = new Set();
     this._eventListeners = new Map();
     this._connectionListeners = new Set();
+    this._signedUrlListeners = new Set();
+    this._signedUrlCache = new Map();
+    this._signingInFlight = new Map();
   }
 
   /**
@@ -48,8 +53,29 @@ export class SchwirlHaClient {
     }
 
     if (hass.states && typeof hass.states === "object") {
-      this._states = { ...hass.states };
-      this._notifyStates();
+      const prevStates = this._prevHassStates;
+      const nextStates = hass.states;
+      this._states = { ...nextStates };
+      this._prevHassStates = nextStates;
+
+      if (prevStates === null) {
+        this._notifyStates(null);
+      } else if (prevStates !== nextStates) {
+        const changedIds = new Set();
+        for (const id of Object.keys(nextStates)) {
+          if (prevStates[id] !== nextStates[id]) {
+            changedIds.add(id);
+          }
+        }
+        for (const id of Object.keys(prevStates)) {
+          if (!Object.prototype.hasOwnProperty.call(nextStates, id)) {
+            changedIds.add(id);
+          }
+        }
+        if (changedIds.size > 0) {
+          this._notifyStates(changedIds);
+        }
+      }
     }
 
     const isConnected = hass.connection?.connected !== false;
@@ -122,10 +148,20 @@ export class SchwirlHaClient {
     }
   }
 
-  _notifyStates() {
+  _notifyStates(changedIds = null) {
     for (const cb of this._stateListeners) {
       try {
-        cb(this._states);
+        cb(this._states, changedIds);
+      } catch (_err) {
+        // Keep listener dispatch isolated.
+      }
+    }
+  }
+
+  _notifySignedUrlReady(path, signedUrl) {
+    for (const cb of this._signedUrlListeners) {
+      try {
+        cb(path, signedUrl);
       } catch (_err) {
         // Keep listener dispatch isolated.
       }
@@ -158,12 +194,22 @@ export class SchwirlHaClient {
 
   /**
    * Subscribe to Home Assistant state map updates.
-   * @param {(states: Record<string, any>) => void} cb
+   * @param {(states: Record<string, any>, changedIds: Set<string>|null) => void} cb
    * @returns {() => void}
    */
   onStateChange(cb) {
     this._stateListeners.add(cb);
     return () => this._stateListeners.delete(cb);
+  }
+
+  /**
+   * Subscribe to background `auth/sign_path` resolutions for standalone `/api/...` URLs.
+   * @param {(path: string, signedUrl: string) => void} cb
+   * @returns {() => void}
+   */
+  onSignedUrlReady(cb) {
+    this._signedUrlListeners.add(cb);
+    return () => this._signedUrlListeners.delete(cb);
   }
 
   /**
@@ -231,7 +277,7 @@ export class SchwirlHaClient {
   }
 
   _getOAuthRedirectUri() {
-    return `${window.location.origin}/schwirl_panel/app/`;
+    return `${window.location.origin}/schwirl_panel/app/index.html`;
   }
 
   /**
@@ -300,7 +346,7 @@ export class SchwirlHaClient {
       return { handled: true, ok: false, error: oauthError, deviceId, lock };
     }
 
-    if (pending?.state && returnedState && pending.state !== returnedState) {
+    if (!pending?.state || !returnedState || pending.state !== returnedState) {
       return { handled: true, ok: false, error: "OAuth state mismatch", deviceId, lock };
     }
 
@@ -357,6 +403,8 @@ export class SchwirlHaClient {
 
   async _refreshOAuthToken(auth) {
     if (!auth?.refresh_token) {
+      this._clearAuth();
+      this._setConnectionStatus("auth_error");
       throw new Error("Missing refresh token");
     }
     const body = new URLSearchParams({
@@ -364,14 +412,31 @@ export class SchwirlHaClient {
       refresh_token: auth.refresh_token,
       client_id: this._getOAuthClientId(),
     });
-    const resp = await fetch(`${window.location.origin}/auth/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
+    let resp;
+    try {
+      resp = await fetch(`${window.location.origin}/auth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+    } catch (netErr) {
+      if (this.hasStandaloneAuth()) {
+        this._setConnectionStatus("reconnecting");
+        this._scheduleReconnect();
+      } else {
+        this._setConnectionStatus("auth_error");
+      }
+      throw netErr;
+    }
     if (!resp.ok) {
       if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
         this._clearAuth();
+        this._setConnectionStatus("auth_error");
+      } else if (this.hasStandaloneAuth()) {
+        this._setConnectionStatus("reconnecting");
+        this._scheduleReconnect();
+      } else {
+        this._setConnectionStatus("auth_error");
       }
       throw new Error(`Token refresh failed (${resp.status})`);
     }
@@ -429,7 +494,12 @@ export class SchwirlHaClient {
     try {
       accessToken = await this._ensureAccessToken();
     } catch (_err) {
-      this._setConnectionStatus("auth_error");
+      if (this.hasStandaloneAuth()) {
+        this._setConnectionStatus("reconnecting");
+        this._scheduleReconnect();
+      } else {
+        this._setConnectionStatus("auth_error");
+      }
       return false;
     }
 
@@ -474,10 +544,29 @@ export class SchwirlHaClient {
         if (msg.type === "auth_required") {
           try {
             const latestToken = await this._ensureAccessToken();
+            if (!latestToken) {
+              this._setConnectionStatus("auth_required");
+              try {
+                ws.close();
+              } catch (_closeErr) {
+                // Ignore close errors.
+              }
+              settleReject(new Error("Authentication required"));
+              return;
+            }
             ws.send(JSON.stringify({ type: "auth", access_token: latestToken }));
           } catch (err) {
-            this._setConnectionStatus("auth_error");
-            ws.close();
+            if (this.hasStandaloneAuth()) {
+              this._setConnectionStatus("reconnecting");
+              this._scheduleReconnect();
+            } else {
+              this._setConnectionStatus("auth_error");
+            }
+            try {
+              ws.close();
+            } catch (_closeErr) {
+              // Ignore close errors.
+            }
             settleReject(err);
           }
           return;
@@ -492,8 +581,6 @@ export class SchwirlHaClient {
         }
 
         if (msg.type === "auth_ok") {
-          this._reconnectAttempt = 0;
-          this._setConnectionStatus("connected");
           try {
             const statesList = await this._sendRawWs({ type: "get_states" });
             if (Array.isArray(statesList)) {
@@ -504,7 +591,7 @@ export class SchwirlHaClient {
                 }
               }
               this._states = map;
-              this._notifyStates();
+              this._notifyStates(null);
             }
             const subTypes = [
               "state_changed",
@@ -517,8 +604,15 @@ export class SchwirlHaClient {
                 this._sendRawWs({ type: "subscribe_events", event_type: eventType })
               )
             );
+            this._reconnectAttempt = 0;
+            this._setConnectionStatus("connected");
             settleResolve(true);
           } catch (err) {
+            try {
+              ws.close();
+            } catch (_closeErr) {
+              // Ignore close errors.
+            }
             settleReject(err);
           }
           return;
@@ -551,7 +645,7 @@ export class SchwirlHaClient {
                 delete next[entityId];
                 this._states = next;
               }
-              this._notifyStates();
+              this._notifyStates(new Set([entityId]));
             }
           } else if (evtType) {
             this._notifyEvent(evtType, evtData);
@@ -669,28 +763,27 @@ export class SchwirlHaClient {
     returnResponse = false,
     enforceScope = false,
   }) {
-    if (enforceScope) {
-      const msg = {
-        type: "schwirl/dashboard/call_service",
-        device_id: deviceId,
-        domain,
-        service,
-        service_data: serviceData || {},
-      };
-      if (target) msg.target = target;
-      if (returnResponse) msg.return_response = true;
-      return await this.callWS(msg);
-    }
-
-    const msg = {
-      type: "call_service",
-      domain,
-      service,
-      service_data: serviceData || {},
-    };
+    const msg = enforceScope
+      ? {
+          type: "schwirl/dashboard/call_service",
+          device_id: deviceId,
+          domain,
+          service,
+          service_data: serviceData || {},
+        }
+      : {
+          type: "call_service",
+          domain,
+          service,
+          service_data: serviceData || {},
+        };
     if (target) msg.target = target;
     if (returnResponse) msg.return_response = true;
-    return await this.callWS(msg);
+    const res = await this.callWS(msg);
+    if (returnResponse && res && typeof res === "object" && "response" in res) {
+      return res.response;
+    }
+    return res;
   }
 
   /**
@@ -721,7 +814,7 @@ export class SchwirlHaClient {
     }
     const eventData = {
       device_id: deviceId,
-      app_version: "0.6.0-web",
+      app_version: "0.6.1-web",
       ...metadata,
     };
     try {
@@ -784,7 +877,7 @@ export class SchwirlHaClient {
             returnResponse: true,
             enforceScope,
           });
-          eventsByEntity[entityId] = result?.response ?? result ?? {};
+          eventsByEntity[entityId] = result ?? {};
         } catch (err) {
           failedSources[entityId] = err?.message || "Calendar query failed";
         }
@@ -794,8 +887,74 @@ export class SchwirlHaClient {
     return { eventsByEntity, failedSources };
   }
 
+  _toOriginUrl(normalizedPath) {
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return `${window.location.origin}${normalizedPath}`;
+    }
+    return normalizedPath;
+  }
+
+  /**
+   * Sign a Home Assistant `/api/...` path for standalone PWA access using `auth/sign_path`
+   * and cache the signed path for 240 seconds.
+   * @param {string} path
+   * @returns {Promise<string>}
+   */
+  async signPath(path) {
+    if (this._destroyed || typeof path !== "string" || !path.trim()) {
+      return "";
+    }
+    const trimmed = path.trim();
+    if (/^(https?:|data:|blob:)/i.test(trimmed)) {
+      return trimmed;
+    }
+    const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+    if (this._hass) {
+      return this._toOriginUrl(normalized);
+    }
+
+    const cached = this._signedUrlCache.get(normalized);
+    if (cached && cached.expiresAt > Date.now()) {
+      return this._toOriginUrl(cached.signedPath);
+    }
+    if (this._signingInFlight.has(normalized)) {
+      return await this._signingInFlight.get(normalized);
+    }
+
+    const signPromise = (async () => {
+      try {
+        const res = await this.callWS({
+          type: "auth/sign_path",
+          path: normalized,
+          expires: 300,
+        });
+        const signedPath =
+          typeof res?.path === "string" && res.path.trim() ? res.path.trim() : "";
+        if (!signedPath) {
+          return "";
+        }
+        this._signedUrlCache.set(normalized, {
+          signedPath,
+          expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+        });
+        const fullUrl = this._toOriginUrl(signedPath);
+        if (!this._destroyed) {
+          this._notifySignedUrlReady(normalized, fullUrl);
+        }
+        return fullUrl;
+      } finally {
+        this._signingInFlight.delete(normalized);
+      }
+    })();
+
+    this._signingInFlight.set(normalized, signPromise);
+    return await signPromise;
+  }
+
   /**
    * Resolve a Home Assistant relative path (such as `/api/camera_proxy/...` or `entity_picture`).
+   * In standalone mode, `/api/...` paths without an embedded `token=` or `authSig=` are signed
+   * asynchronously via `auth/sign_path` (returning `""` until cached so `<img>` never fires a 401).
    * @param {string|null|undefined} path
    * @returns {string}
    */
@@ -808,10 +967,28 @@ export class SchwirlHaClient {
       return trimmed;
     }
     const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-    if (typeof window !== "undefined" && window.location?.origin) {
-      return `${window.location.origin}${normalized}`;
+    if (/[?&](?:token|authSig)=/i.test(normalized)) {
+      return this._toOriginUrl(normalized);
     }
-    return normalized;
+    if (this._hass) {
+      return this._toOriginUrl(normalized);
+    }
+    if (normalized.startsWith("/api/")) {
+      const cached = this._signedUrlCache.get(normalized);
+      if (cached && cached.expiresAt > Date.now()) {
+        return this._toOriginUrl(cached.signedPath);
+      }
+      if (cached) {
+        this._signedUrlCache.delete(normalized);
+      }
+      if (!this._destroyed && this.hasStandaloneAuth()) {
+        this.signPath(normalized).catch(() => {
+          // Keep returning "" until next render or successful signing.
+        });
+      }
+      return "";
+    }
+    return this._toOriginUrl(normalized);
   }
 
   /**
@@ -823,6 +1000,9 @@ export class SchwirlHaClient {
       this._reconnectTimer = null;
     }
     this._clearAuth();
+    this._signedUrlCache.clear();
+    this._signingInFlight.clear();
+    this._prevHassStates = null;
     try {
       window.sessionStorage.removeItem(OAUTH_PENDING_STORAGE_KEY);
     } catch (_err) {
@@ -840,6 +1020,11 @@ export class SchwirlHaClient {
     this._setConnectionStatus("auth_required");
   }
 
+  /** @returns {boolean} */
+  isDestroyed() {
+    return this._destroyed;
+  }
+
   /**
    * Tear down all listeners, timers, and sockets when the dashboard unmounts.
    */
@@ -850,6 +1035,14 @@ export class SchwirlHaClient {
       this._reconnectTimer = null;
     }
     this._clearHaSubscriptions();
+    for (const pending of this._pendingRequests.values()) {
+      try {
+        pending.reject(new Error("SchwirlHaClient destroyed"));
+      } catch (_err) {
+        // Ignore rejection handler errors.
+      }
+    }
+    this._pendingRequests.clear();
     if (this._ws) {
       try {
         this._ws.close();
@@ -858,9 +1051,11 @@ export class SchwirlHaClient {
       }
       this._ws = null;
     }
-    this._pendingRequests.clear();
     this._stateListeners.clear();
     this._eventListeners.clear();
     this._connectionListeners.clear();
+    this._signedUrlListeners.clear();
+    this._signedUrlCache.clear();
+    this._signingInFlight.clear();
   }
 }

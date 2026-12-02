@@ -19,13 +19,13 @@ from .const import (
 )
 from .http_api import get_active_music_assistant_entries
 from .presence import SchwirlPresenceTracker
+from .scope_policy import build_profile_scope
 from .security import (
     PinRateLimiter,
     filter_config_for_user,
     hash_pin,
     merge_preserved_pin_hashes,
     prepare_bootstrap_payload,
-    profile_allowed_entity_ids,
     replace_pin_hashes_with_flags,
     user_has_explicit_restricted_assignment,
     verify_pin,
@@ -414,86 +414,6 @@ def ws_test_reload(
     connection.send_result(msg["id"], {"pushed": True, "payload": payload})
 
 
-def _extract_entity_ids(container: dict[str, Any]) -> tuple[list[str], bool]:
-    """Extract entity_id strings from a dict (str or list[str]). Returns (ids, is_valid)."""
-    if "entity_id" not in container or container["entity_id"] is None:
-        return [], True
-    raw = container["entity_id"]
-    if isinstance(raw, str):
-        return [raw.strip()], True
-    if isinstance(raw, (list, tuple)):
-        extracted: list[str] = []
-        for item in raw:
-            if not isinstance(item, str):
-                return [], False
-            extracted.append(item.strip())
-        return extracted, True
-    return [], False
-
-
-def _validate_scoped_service_call(
-    hass: HomeAssistant,
-    raw_config: dict[str, Any],
-    profile: dict[str, Any],
-    device_id: str,
-    domain: str,
-    service: str,
-    service_data: dict[str, Any],
-    target: dict[str, Any],
-) -> str | None:
-    """Return an error reason if the service call violates profile entity scope, else None."""
-    if any(key in target for key in ("area_id", "device_id", "floor_id", "label_id")):
-        return "Area, device, floor, and label targets are not permitted under entity scope."
-
-    target_entities, target_ok = _extract_entity_ids(target)
-    data_entities, data_ok = _extract_entity_ids(service_data)
-    if not target_ok or not data_ok:
-        return "Invalid entity_id target."
-
-    entity_ids = target_entities + data_entities
-    group_members_raw = service_data.get("group_members")
-    if group_members_raw is not None:
-        if isinstance(group_members_raw, str):
-            entity_ids.append(group_members_raw.strip())
-        elif isinstance(group_members_raw, (list, tuple)) and all(
-            isinstance(item, str) for item in group_members_raw
-        ):
-            entity_ids.extend(item.strip() for item in group_members_raw)
-        else:
-            return "Invalid group_members target."
-
-    if entity_ids:
-        allowed_entities = profile_allowed_entity_ids(profile, raw_config)
-        for eid in entity_ids:
-            if not eid or eid.lower() == "all" or eid not in allowed_entities:
-                return f"Entity '{eid}' is not allowed for profile '{device_id}'."
-        return None
-
-    if domain == "music_assistant" and service in ("get_library", "search"):
-        ma_cfg = raw_config.get("music_assistant")
-        if isinstance(ma_cfg, dict) and ma_cfg.get("enabled", True) is False:
-            return "Music Assistant integration is disabled in Schwirl config."
-        supplied_entry_id = service_data.get("config_entry_id")
-        if supplied_entry_id is None:
-            supplied_entry_id = target.get("config_entry_id")
-        if supplied_entry_id is not None:
-            if not isinstance(supplied_entry_id, str) or not supplied_entry_id.strip():
-                return "Invalid Music Assistant config_entry_id."
-            valid_entry_ids = {
-                entry["entry_id"] for entry in get_active_music_assistant_entries(hass)
-            }
-            configured_entry_id = (
-                ma_cfg.get("config_entry_id") if isinstance(ma_cfg, dict) else None
-            )
-            if isinstance(configured_entry_id, str) and configured_entry_id.strip():
-                valid_entry_ids.add(configured_entry_id.strip())
-            if supplied_entry_id.strip() not in valid_entry_ids:
-                return "Music Assistant config_entry_id is not authorized."
-        return None
-
-    return "Service call requires an allowed entity_id target."
-
-
 @websocket_api.websocket_command({vol.Required("type"): "schwirl/dashboard/bootstrap"})
 @callback
 def ws_dashboard_bootstrap(
@@ -594,16 +514,8 @@ async def ws_dashboard_call_service(
     service_data = dict(msg.get("service_data") or {})
     target = dict(msg.get("target") or {})
     if enforce_scope:
-        error_reason = _validate_scoped_service_call(
-            hass,
-            raw_config,
-            profile,
-            device_id,
-            domain,
-            service,
-            service_data,
-            target,
-        )
+        scope = build_profile_scope(profile, raw_config, hass)
+        error_reason = scope.check_call(domain, service, service_data, target)
         if error_reason is not None:
             connection.send_error(msg["id"], "unauthorized", error_reason)
             return
@@ -633,8 +545,8 @@ async def ws_dashboard_call_service(
         vol.Optional("device_id"): _accept_any,
     }
 )
-@callback
-def ws_verify_pin(
+@websocket_api.async_response
+async def ws_verify_pin(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -655,6 +567,7 @@ def ws_verify_pin(
     )
 
     target_hash: str | None = None
+    rate_key: tuple[str, ...] = ("global",)
     if device_id is not None:
         for profile in raw_config.get("profiles", []):
             if (
@@ -665,11 +578,13 @@ def ws_verify_pin(
                 p_hash = profile.get("kiosk_pin_hash")
                 if isinstance(p_hash, str) and p_hash.strip():
                     target_hash = p_hash
+                    rate_key = ("profile", device_id)
                 break
     if target_hash is None:
         g_hash = raw_config.get("kiosk_pin_hash")
         if isinstance(g_hash, str) and g_hash.strip():
             target_hash = g_hash
+            rate_key = ("global",)
 
     if target_hash is None:
         connection.send_result(
@@ -677,10 +592,6 @@ def ws_verify_pin(
             {"valid": False, "locked_seconds": 0, "configured": False},
         )
         return
-
-    ha_user = getattr(connection, "user", None)
-    user_key = (str(getattr(ha_user, "id", "") or "").strip() if ha_user is not None else "") or "anon"
-    rate_key = (user_key, device_id or "global")
 
     locked = _PIN_RATE_LIMITER.locked_seconds(rate_key)
     if locked > 0:
@@ -690,7 +601,8 @@ def ws_verify_pin(
         )
         return
 
-    if verify_pin(msg["pin"], target_hash):
+    verified = await hass.async_add_executor_job(verify_pin, msg["pin"], target_hash)
+    if verified:
         _PIN_RATE_LIMITER.record_success(rate_key)
         connection.send_result(
             msg["id"],
@@ -777,7 +689,7 @@ async def ws_pin_set(
         return
     else:
         try:
-            new_hash = hash_pin(pin_raw)
+            new_hash = await hass.async_add_executor_job(hash_pin, pin_raw)
         except ValueError as err:
             connection.send_error(msg["id"], "invalid_pin", str(err))
             return

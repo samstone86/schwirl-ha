@@ -97,7 +97,7 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   _versionLabel() {
-    const raw = this._integrationVersion || this._panel?.config?.version || "0.6.0";
+    const raw = this._integrationVersion || this._panel?.config?.version || "0.6.1";
     return raw.startsWith("v") ? raw : `v${raw}`;
   }
 
@@ -465,7 +465,7 @@ class SchwirlConfigPanel extends HTMLElement {
   }
 
   async _copyKioskUrl(deviceId) {
-    const path = `/schwirl_panel/app/?device_id=${encodeURIComponent(deviceId || "")}&lock=1`;
+    const path = `/schwirl_panel/app/index.html?device_id=${encodeURIComponent(deviceId || "")}&lock=1`;
     const origin =
       typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
         ? window.location.origin
@@ -1065,8 +1065,8 @@ class SchwirlConfigPanel extends HTMLElement {
     const pinError = this._profilePinErrors[devId] || "";
     const pinBusy = Boolean(this._profilePinBusy[devId]);
     const encodedDevId = encodeURIComponent(devId);
-    const kioskUrl = `/schwirl_panel/app/?device_id=${encodedDevId}&lock=1`;
-    const previewUrl = `/schwirl_panel/app/?device_id=${encodedDevId}`;
+    const kioskUrl = `/schwirl_panel/app/index.html?device_id=${encodedDevId}&lock=1`;
+    const previewUrl = `/schwirl_panel/app/index.html?device_id=${encodedDevId}`;
 
     return `
       <div class="sub-section" style="margin-top: 12px;">

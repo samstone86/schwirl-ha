@@ -9,7 +9,7 @@ Home Assistant **Marketplace** integration (`custom_components/schwirl`) for **S
 ## Features
 - **Schwirl Web Interface (HA Panel + Standalone Fullscreen PWA):**
   - **Home Assistant Sidebar Dashboard (`/schwirl-dashboard`):** Material 3 Expressive (`v0.6.0`) web dashboard matching Schwirl Android's Day/Night adaptive theme, dynamic accent seed color, expressive pill morphing on active states, and responsive layout across desktop, iPad, Android tablets, and mobile viewports (toggleable in integration options via `show_dashboard_panel`).
-  - **Standalone Fullscreen PWA (`/schwirl_panel/app/`):** Installable Progressive Web App (`manifest.webmanifest` + Service Worker `sw.js`) for tablets, wall kiosks, and phones. Supports direct profile targeting and kiosk lock via query parameters (`/schwirl_panel/app/?device_id=<device_id>&lock=1`), optional Screen Wake Lock, and optional `schwirl_panel_heartbeat` presence reporting.
+  - **Standalone Fullscreen PWA (`/schwirl_panel/app/index.html`):** Installable Progressive Web App (`manifest.webmanifest` + Service Worker `sw.js`) for tablets, wall kiosks, and phones. Supports direct profile targeting and kiosk lock via query parameters (`/schwirl_panel/app/index.html?device_id=<device_id>&lock=1`), optional Screen Wake Lock, and optional `schwirl_panel_heartbeat` presence reporting.
   - **OAuth2 & Long-Lived Access Token (LLAT) Login:** Standalone PWA sessions authenticate seamlessly via Home Assistant IndieAuth OAuth2 (with automatic token refresh) or a collapsible Long-Lived Access Token input for dedicated kiosk browsers.
   - **All 9 Interactive Tile Types & Detail Sheets:** Full interactive control and Material 3 Expressive detail sheets for `light` (power, brightness slider, Kelvin color temperature & presets), `climate` (target temp steppers, HVAC modes & presets), `switch`, `scene`, `media` (Music Assistant queue, library, search, quick presets & multi-room speaker grouping with `media_player` fallback), `camera` (snapshots + HLS/MJPEG live stream modal), `weather_clock`, `intercom_shortcut`, and `calendar` (interactive Agenda, Month grid, and color-coded Waste Collection schedule tabs), alongside live Doorbell auto-popup (`kiosk_doorbell_ring`) and `schwirl_alert` banners.
 - **Multi-Display Room Isolation & Server-Hashed Kiosk PIN Lock:**
@@ -34,7 +34,7 @@ Home Assistant **Marketplace** integration (`custom_components/schwirl`) for **S
 5. Open **Schwirl** from the sidebar to configure your wall panels and room isolation:
    - **Android Schwirl Panels:** Point each panel's `Remote Config Path` to `/api/schwirl/config`.
    - **Home Assistant Web Dashboard:** Click **Open Dashboard** in the Configurator header or select **Schwirl Dashboard** (`/schwirl-dashboard`) in the Home Assistant sidebar.
-   - **Dedicated Web Kiosk / PWA:** Copy a profile's Kiosk URL (`/schwirl_panel/app/?device_id=<device_id>&lock=1`) from **Panels & Profiles**, open it on your tablet/phone browser, sign in via Home Assistant OAuth2 or LLAT, and install to your home screen.
+   - **Dedicated Web Kiosk / PWA:** Copy a profile's Kiosk URL (`/schwirl_panel/app/index.html?device_id=<device_id>&lock=1`) from **Panels & Profiles**, open it on your tablet/phone browser, sign in via Home Assistant OAuth2 or LLAT, and install to your home screen.
 
 ## Web Kiosk Room Isolation & PIN Security
 1. **Configure a Global PIN:** In the **Schwirl** Configurator under **Global Settings & Theme → Web Kiosk & Security (PIN Lock)**, set a 4–12 character Global Kiosk Unlock PIN.

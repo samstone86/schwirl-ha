@@ -1,6 +1,5 @@
-const CACHE_NAME = "schwirl-dashboard-v0.6.0";
+const CACHE_NAME = "schwirl-app-v0.6.1";
 const APP_SHELL_ASSETS = [
-  "/schwirl_panel/app/",
   "/schwirl_panel/app/index.html",
   "/schwirl_panel/app/manifest.webmanifest",
   "/schwirl_panel/app/icon.svg",
@@ -29,7 +28,15 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+        Promise.all(
+          keys
+            .filter(
+              (k) =>
+                (k.startsWith("schwirl-app-") || k.startsWith("schwirl-dashboard-")) &&
+                k !== CACHE_NAME
+            )
+            .map((k) => caches.delete(k))
+        )
       )
       .then(() => self.clients.claim())
   );
@@ -65,7 +72,17 @@ self.addEventListener("fetch", (event) => {
           }
           return networkResp;
         })
-        .catch(() => caches.match(request))
+        .catch(() =>
+          caches.match(request, { ignoreSearch: true }).then((cached) => {
+            if (cached) {
+              return cached;
+            }
+            if (request.mode === "navigate") {
+              return caches.match("/schwirl_panel/app/index.html");
+            }
+            return undefined;
+          })
+        )
     );
   }
 });

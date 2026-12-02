@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+### Fixed
+- **Standalone PWA Entry & Service Worker Caching (`frontend/app/*`, `frontend/schwirl-panel.js`, `README.md`):** Updated all Web Kiosk PWA links, manifest start URL, OAuth redirect target, and Configurator copy/preview URLs to `/schwirl_panel/app/index.html`, bumped the Service Worker cache to `schwirl-app-v0.6.1` with old-cache cleanup, network-first static asset caching, `ignoreSearch: true` matching, and `/api/` & `/auth/` bypasses.
+- **Render Batching & Active Control Preservation (`frontend/dashboard/schwirl-dashboard.js`):** Introduced persistent `#shell`, `#modal-layer`, and `#overlay-layer` containers, `_relevantEntityIds` entity-diffed `requestAnimationFrame` render batching, active slider-drag guards, and state-update guards to prevent camera/doorbell live modals from tearing down during background updates.
+- **Music Assistant Queue, Search & Entry Fallbacks (`frontend/dashboard/*`):** Added and wired `parseMaQueue`, `parseMaSearch`, and `parseMaLibrary` response parsers and fell back to `this._musicAssistantEntries[0]?.entry_id` when no explicit `config_entry_id` is configured.
+- **Non-Blocking PIN Hashing & Lockout Isolation (`security.py`, `websocket_api.py`):** Offloaded `PBKDF2-HMAC-SHA256` PIN hashing and verification (`schwirl/pin/set`, `schwirl/verify_pin`) to `hass.async_add_executor_job`, rejected hashes with `iterations > 1_000_000`, and isolated rate-limit keys strictly per PIN target (`("profile", device_id)` vs `("global",)`).
+- **Persistent Kiosk Lock & Admin-Only PIN-less Unlock:** Persisted kiosk lock state in `localStorage`, ignored `?lock=0` bypasses, and restricted PIN-less unlock to authenticated Home Assistant admin users.
+- **OAuth2 & WebSocket Lifecycle Hardening (`frontend/app/ha-client.js`):** Enforced strict OAuth `state` validation (rejecting missing or mismatched state), kept transient token-refresh failures on reconnect instead of dropping into `auth_error`, transitioned to `connected` only after `get_states` + `subscribe_events` (closing the socket on failure), rejected pending requests in `destroy()` with fresh client instances on re-attach, and cached `auth/sign_path` signatures for unsigned `/api/...` paths.
+- **Android Config API Compatibility (`http_api.py`):** Kept `/api/schwirl/config` unfiltered by user to preserve Schwirl Android v1.1.0 compatibility while still stripping internal web-only fields.
+- **Shared Scope Policy Matrix (`scope_policy.py`):** Enforced an explicit `(domain, service)` allowlist matrix (`ScopePolicy`), validated `media_player.join` member subsets and `schwirl.broadcast` display names / `allow_broadcast`, and rejected `script.*`, `shell_command.*`, `"all"`, and area targets.
+- **Camera, Intercom & Speaker-Join UI Fixes:** Fixed camera stream modal lifecycle, intercom shortcut handling, and multi-room speaker-join UI controls, and updated the Configurator fallback version badge to `"0.6.1"`.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

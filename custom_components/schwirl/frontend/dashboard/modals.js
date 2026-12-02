@@ -78,6 +78,9 @@ function formatEventTimeRange(ev, lang, t) {
 }
 
 function buildCameraUrls(entityId, tile, ctx) {
+  if (!entityId && !tile?.mjpeg_fallback_url) {
+    return { snapshotUrl: "", mjpegUrl: "" };
+  }
   const entity = entityId ? ctx.states[entityId] : null;
   const attrs = entity?.attributes || {};
   const accessToken = typeof attrs.access_token === "string" ? attrs.access_token.trim() : "";
@@ -86,7 +89,7 @@ function buildCameraUrls(entityId, tile, ctx) {
 
   let snapshotPath = picture || `/api/camera_proxy/${encodeURIComponent(entityId || "")}`;
   if (!picture && accessToken) {
-    snapshotPath += `?token=${encodeURIComponent(accessToken)}`;
+    snapshotPath += (snapshotPath.includes("?") ? "&" : "?") + `token=${encodeURIComponent(accessToken)}`;
   }
   if (tick > 0) {
     snapshotPath += (snapshotPath.includes("?") ? "&" : "?") + `_t=${tick}`;
@@ -96,7 +99,10 @@ function buildCameraUrls(entityId, tile, ctx) {
     (tile?.mjpeg_fallback_url && String(tile.mjpeg_fallback_url).trim()) ||
     `/api/camera_proxy_stream/${encodeURIComponent(entityId || "")}`;
   if (!tile?.mjpeg_fallback_url && accessToken) {
-    mjpegPath += `?token=${encodeURIComponent(accessToken)}`;
+    mjpegPath += (mjpegPath.includes("?") ? "&" : "?") + `token=${encodeURIComponent(accessToken)}`;
+  }
+  if (tick > 0) {
+    mjpegPath += (mjpegPath.includes("?") ? "&" : "?") + `_t=${tick}`;
   }
 
   return {
@@ -474,45 +480,58 @@ function renderMediaPlayerColumn(modalState, ctx) {
   `;
 }
 
+function renderQueueEntry(item, heading, ctx) {
+  if (!item) return "";
+  const artUrl = item.image && ctx.client?.getAuthUrl ? ctx.client.getAuthUrl(item.image) : "";
+  return `
+    <div class="card-surface">
+      <div class="settings-row">
+        <strong>${escapeHtml(heading)}</strong>
+      </div>
+      <button
+        type="button"
+        class="list-item"
+        data-modal-action="media-play-item"
+        data-media-id="${escapeHtml(item.uri || "")}"
+        data-media-type="${escapeHtml(item.media_type || "track")}"
+      >
+        ${
+          artUrl
+            ? `<img class="media-sheet__art" style="width: 44px; height: 44px; border-radius: 12px;" src="${escapeHtml(artUrl)}" alt="${escapeHtml(item.name || "")}" />`
+            : `<div class="tile__icon-badge">${renderIcon("queue_music", "schwirl-icon schwirl-icon--sm")}</div>`
+        }
+        <div class="list-item__content">
+          <div class="list-item__title">${escapeHtml(item.name || "")}</div>
+          ${item.artist ? `<div class="tile__meta">${escapeHtml(item.artist)}</div>` : ""}
+        </div>
+        ${renderIcon("play_arrow", "schwirl-icon schwirl-icon--sm")}
+      </button>
+    </div>
+  `;
+}
+
 function renderMediaQueueTab(modalState, ctx) {
   const { t } = ctx;
-  const items = Array.isArray(modalState.maQueue) ? modalState.maQueue : [];
   if (modalState.maUnavailable) {
     return `<div class="card-surface"><div class="tile__meta">${escapeHtml(t("media.no_ma_warning"))}</div></div>`;
   }
-  if (!items.length) {
+  const q = modalState.maQueue;
+  if (!q || (!q.currentItem && !q.nextItem && !(q.itemsCount > 0))) {
     return `<div class="card-surface"><div class="tile__meta">${escapeHtml(t("media.queue_empty"))}</div></div>`;
   }
   return `
-    <div class="list-stack">
-      ${items
-        .slice(0, 25)
-        .map((item, idx) => {
-          const name = item?.media_item?.name || item?.name || item?.title || `#${idx + 1}`;
-          const artist =
-            item?.media_item?.artists?.[0]?.name ||
-            item?.artist ||
-            item?.media_item?.album?.name ||
-            "";
-          const uri = item?.media_item?.uri || item?.uri || item?.media_id || "";
-          const mediaType = item?.media_item?.media_type || item?.media_type || "track";
-          return `
-            <button
-              type="button"
-              class="list-item"
-              data-modal-action="media-play-item"
-              data-media-id="${escapeHtml(uri)}"
-              data-media-type="${escapeHtml(mediaType)}"
-            >
-              <div class="list-item__content">
-                <div class="list-item__title">${escapeHtml(name)}</div>
-                ${artist ? `<div class="tile__meta">${escapeHtml(artist)}</div>` : ""}
+    <div class="sheet-one-col">
+      ${
+        q.itemsCount > 0
+          ? `<div class="card-surface">
+              <div class="settings-row">
+                <span class="tile__meta">${escapeHtml(t("media.items_in_queue", { count: q.itemsCount }))}</span>
               </div>
-              ${renderIcon("play_arrow", "schwirl-icon schwirl-icon--sm")}
-            </button>
-          `;
-        })
-        .join("")}
+            </div>`
+          : ""
+      }
+      ${q.currentItem ? renderQueueEntry(q.currentItem, t("media.now_playing"), ctx) : ""}
+      ${q.nextItem ? renderQueueEntry(q.nextItem, t("media.up_next"), ctx) : ""}
     </div>
   `;
 }
@@ -1193,9 +1212,13 @@ function renderCameraModal(modalState, ctx) {
   if (mode === "hls" && modalState.hlsUrl) {
     mediaHtml = `<video class="camera-video" autoplay muted playsinline controls src="${escapeHtml(modalState.hlsUrl)}"></video>`;
   } else if (mode === "mjpeg") {
-    mediaHtml = `<img class="camera-video" src="${escapeHtml(mjpegUrl)}" alt="${escapeHtml(label)}" />`;
+    mediaHtml = mjpegUrl
+      ? `<img class="camera-video" src="${escapeHtml(mjpegUrl)}" alt="${escapeHtml(label)}" />`
+      : `<div class="camera-tile__placeholder">${renderIcon(tile.icon || "videocam", "schwirl-icon schwirl-icon--xl")}</div>`;
   } else {
-    mediaHtml = `<img class="camera-video" src="${escapeHtml(snapshotUrl)}" alt="${escapeHtml(label)}" />`;
+    mediaHtml = snapshotUrl
+      ? `<img class="camera-video" src="${escapeHtml(snapshotUrl)}" alt="${escapeHtml(label)}" />`
+      : `<div class="camera-tile__placeholder">${renderIcon(tile.icon || "videocam", "schwirl-icon schwirl-icon--xl")}</div>`;
   }
 
   const headerButtons = `
@@ -1251,15 +1274,24 @@ function renderPinModal(modalState, ctx) {
   const dotSlots = Math.max(4, Math.min(12, bufferLen || 4));
 
   if (modalState.noPinConfigured) {
-    const bodyHtml = `
-      <div class="pin-pad">
-        <div class="tile__meta">${escapeHtml(t("pin.no_pin_configured"))}</div>
-        <button type="button" class="btn btn--primary" data-modal-action="pin-unlock-unconfigured">
-          ${renderIcon("lock_open", "schwirl-icon schwirl-icon--sm")}
-          <span>${escapeHtml(t("pin.unlock_anyway"))}</span>
-        </button>
-      </div>
-    `;
+    const canAdminUnlock = Boolean(ctx.isAdmin);
+    const bodyHtml = canAdminUnlock
+      ? `
+        <div class="pin-pad">
+          <div class="tile__meta">${escapeHtml(t("pin.no_pin_configured"))}</div>
+          ${modalState.error ? `<div class="error-box">${escapeHtml(modalState.error)}</div>` : ""}
+          <button type="button" class="btn btn--primary" data-modal-action="pin-unlock-unconfigured">
+            ${renderIcon("lock_open", "schwirl-icon schwirl-icon--sm")}
+            <span>${escapeHtml(t("pin.unlock_anyway"))}</span>
+          </button>
+        </div>
+      `
+      : `
+        <div class="pin-pad">
+          <div class="error-box">${escapeHtml(modalState.error || t("pin.pin_required_no_pin_non_admin"))}</div>
+          <div class="tile__meta">${escapeHtml(t("pin.pin_admin_only"))}</div>
+        </div>
+      `;
     return renderSheetShell(t("pin.title"), "lock", bodyHtml, ctx);
   }
 
@@ -1422,7 +1454,7 @@ function renderSettingsModal(modalState, ctx) {
     <div class="card-surface">
       <div class="settings-row">
         <span class="tile__meta">${escapeHtml(t("settings.version"))}</span>
-        <span class="status-pill">v${escapeHtml(integrationVersion || "0.6.0")}</span>
+        <span class="status-pill">v${escapeHtml(integrationVersion || "0.6.1")}</span>
       </div>
       ${
         isStandalone
@@ -1618,157 +1650,181 @@ export function renderActiveModal(modalState, ctx) {
   }
 }
 
-/**
- * Bind DOM event listeners for the currently rendered modal inside `rootEl`.
- * Uses direct element binding (zero inline event handler attributes).
- * @param {ShadowRoot|HTMLElement} rootEl
- * @param {Record<string, any>|null} modalState
- * @param {Record<string, Function>} handlers
- */
-export function bindModalEvents(rootEl, modalState, handlers = {}) {
-  if (!rootEl || !modalState) return;
+const BOUND_MODAL_ROOTS = new WeakMap();
 
-  const scrim = rootEl.querySelector("[data-modal-action='backdrop-close']");
-  if (scrim) {
-    scrim.addEventListener("click", (e) => {
-      if (e.target === scrim) {
-        handlers.onClose?.();
-      }
-    });
+/**
+ * Attach permanent delegated DOM event listeners to `rootEl` for modal sheets.
+ * Safe to call once on a persistent container (`#modal-layer`) or repeatedly on replaced DOM.
+ * Uses zero inline event handler attributes.
+ * @param {ShadowRoot|HTMLElement} rootEl
+ * @param {Record<string, any>|Function|null} modalStateOrGetter
+ * @param {Record<string, Function>|Function} handlersOrGetter
+ */
+export function bindModalEvents(rootEl, modalStateOrGetter, handlersOrGetter = {}) {
+  if (!rootEl) return;
+
+  const getModalState =
+    typeof modalStateOrGetter === "function" ? modalStateOrGetter : () => modalStateOrGetter;
+  const getHandlers =
+    typeof handlersOrGetter === "function" ? handlersOrGetter : () => handlersOrGetter || {};
+
+  const alreadyBound = BOUND_MODAL_ROOTS.has(rootEl);
+  BOUND_MODAL_ROOTS.set(rootEl, { getModalState, getHandlers });
+  if (alreadyBound) {
+    return;
   }
 
-  rootEl.querySelectorAll("[data-modal-action]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const action = el.dataset.modalAction;
-      switch (action) {
-        case "close":
-          handlers.onClose?.();
-          break;
-        case "light-toggle":
-          handlers.onLightToggle?.();
-          break;
-        case "light-kelvin-preset":
-          handlers.onLightKelvin?.(Number(el.dataset.kelvin));
-          break;
-        case "climate-temp-step":
-          handlers.onClimateTempStep?.(Number(el.dataset.delta));
-          break;
-        case "climate-hvac-mode":
-          handlers.onClimateHvacMode?.(el.dataset.mode);
-          break;
-        case "climate-preset-mode":
-          handlers.onClimatePresetMode?.(el.dataset.preset);
-          break;
-        case "media-prev":
-          handlers.onMediaTransport?.("media_previous_track");
-          break;
-        case "media-play-pause":
-          handlers.onMediaTransport?.("media_play_pause");
-          break;
-        case "media-next":
-          handlers.onMediaTransport?.("media_next_track");
-          break;
-        case "media-mute":
-          handlers.onMediaMuteToggle?.();
-          break;
-        case "media-tab":
-          handlers.onMediaTab?.(el.dataset.tab);
-          break;
-        case "media-library-type":
-          handlers.onMediaLibraryType?.(el.dataset.mediaType);
-          break;
-        case "media-play-preset":
-          handlers.onMediaPlayPreset?.(Number(el.dataset.presetIdx));
-          break;
-        case "media-play-item":
-          handlers.onMediaPlayItem?.(el.dataset.mediaId, el.dataset.mediaType);
-          break;
-        case "media-search-submit": {
-          const input = rootEl.querySelector("[data-modal-input='media-search']");
-          handlers.onMediaSearch?.(input?.value || "");
-          break;
-        }
-        case "media-join":
-          handlers.onMediaJoin?.(el.dataset.speakerId);
-          break;
-        case "media-unjoin":
-          handlers.onMediaUnjoin?.(el.dataset.speakerId);
-          break;
-        case "calendar-refresh":
-          handlers.onCalendarRefresh?.();
-          break;
-        case "calendar-filter":
-          handlers.onCalendarFilter?.(el.dataset.filter);
-          break;
-        case "calendar-tab":
-          handlers.onCalendarTab?.(el.dataset.tab);
-          break;
-        case "calendar-prev-month":
-          handlers.onCalendarMonthStep?.(-1);
-          break;
-        case "calendar-next-month":
-          handlers.onCalendarMonthStep?.(1);
-          break;
-        case "calendar-today":
-          handlers.onCalendarToday?.();
-          break;
-        case "calendar-select-date":
-          handlers.onCalendarSelectDate?.(el.dataset.date);
-          break;
-        case "calendar-toggle-event":
-          handlers.onCalendarToggleEvent?.(el.dataset.eventId);
-          break;
-        case "camera-refresh":
-          handlers.onCameraRefresh?.();
-          break;
-        case "camera-fullscreen": {
-          const stage = rootEl.getElementById?.("schwirl-camera-stage") ||
-            rootEl.querySelector("#schwirl-camera-stage");
-          if (stage && typeof stage.requestFullscreen === "function") {
-            stage.requestFullscreen().catch(() => {
-              // Ignore fullscreen rejection on restricted platforms.
-            });
-          }
-          break;
-        }
-        case "camera-mode":
-          handlers.onCameraMode?.(el.dataset.mode);
-          break;
-        case "pin-digit":
-          handlers.onPinDigit?.(el.dataset.digit);
-          break;
-        case "pin-clear":
-          handlers.onPinClear?.();
-          break;
-        case "pin-backspace":
-          handlers.onPinBackspace?.();
-          break;
-        case "pin-submit":
-          handlers.onPinSubmit?.();
-          break;
-        case "pin-unlock-unconfigured":
-          handlers.onPinUnlockUnconfigured?.();
-          break;
-        case "settings-toggle-lock":
-          handlers.onSettingsToggleLock?.();
-          break;
-        case "settings-theme":
-          handlers.onSettingsTheme?.(el.dataset.value);
-          break;
-        case "settings-lang":
-          handlers.onSettingsLang?.(el.dataset.value);
-          break;
-        case "settings-logout":
-          handlers.onSettingsLogout?.();
-          break;
-        default:
-          break;
+  rootEl.addEventListener("click", (e) => {
+    const entry = BOUND_MODAL_ROOTS.get(rootEl);
+    if (!entry || !entry.getModalState()) return;
+    const handlers = entry.getHandlers() || {};
+
+    const target = e.target;
+    if (target?.dataset?.modalAction === "backdrop-close") {
+      handlers.onClose?.();
+      return;
+    }
+
+    const el = target?.closest?.("[data-modal-action]");
+    if (!el || !rootEl.contains(el)) return;
+    const action = el.dataset.modalAction;
+    if (action === "backdrop-close") return;
+
+    switch (action) {
+      case "close":
+        handlers.onClose?.();
+        break;
+      case "light-toggle":
+        handlers.onLightToggle?.();
+        break;
+      case "light-kelvin-preset":
+        handlers.onLightKelvin?.(Number(el.dataset.kelvin));
+        break;
+      case "climate-temp-step":
+        handlers.onClimateTempStep?.(Number(el.dataset.delta));
+        break;
+      case "climate-hvac-mode":
+        handlers.onClimateHvacMode?.(el.dataset.mode);
+        break;
+      case "climate-preset-mode":
+        handlers.onClimatePresetMode?.(el.dataset.preset);
+        break;
+      case "media-prev":
+        handlers.onMediaTransport?.("media_previous_track");
+        break;
+      case "media-play-pause":
+        handlers.onMediaTransport?.("media_play_pause");
+        break;
+      case "media-next":
+        handlers.onMediaTransport?.("media_next_track");
+        break;
+      case "media-mute":
+        handlers.onMediaMuteToggle?.();
+        break;
+      case "media-tab":
+        handlers.onMediaTab?.(el.dataset.tab);
+        break;
+      case "media-library-type":
+        handlers.onMediaLibraryType?.(el.dataset.mediaType);
+        break;
+      case "media-play-preset":
+        handlers.onMediaPlayPreset?.(Number(el.dataset.presetIdx));
+        break;
+      case "media-play-item":
+        handlers.onMediaPlayItem?.(el.dataset.mediaId, el.dataset.mediaType);
+        break;
+      case "media-search-submit": {
+        const input = rootEl.querySelector("[data-modal-input='media-search']");
+        handlers.onMediaSearch?.(input?.value || "");
+        break;
       }
-    });
+      case "media-join":
+        handlers.onMediaJoin?.(el.dataset.speakerId);
+        break;
+      case "media-unjoin":
+        handlers.onMediaUnjoin?.(el.dataset.speakerId);
+        break;
+      case "calendar-refresh":
+        handlers.onCalendarRefresh?.();
+        break;
+      case "calendar-filter":
+        handlers.onCalendarFilter?.(el.dataset.filter);
+        break;
+      case "calendar-tab":
+        handlers.onCalendarTab?.(el.dataset.tab);
+        break;
+      case "calendar-prev-month":
+        handlers.onCalendarMonthStep?.(-1);
+        break;
+      case "calendar-next-month":
+        handlers.onCalendarMonthStep?.(1);
+        break;
+      case "calendar-today":
+        handlers.onCalendarToday?.();
+        break;
+      case "calendar-select-date":
+        handlers.onCalendarSelectDate?.(el.dataset.date);
+        break;
+      case "calendar-toggle-event":
+        handlers.onCalendarToggleEvent?.(el.dataset.eventId);
+        break;
+      case "camera-refresh":
+        handlers.onCameraRefresh?.();
+        break;
+      case "camera-fullscreen": {
+        const stage =
+          rootEl.getElementById?.("schwirl-camera-stage") ||
+          rootEl.querySelector("#schwirl-camera-stage");
+        if (stage && typeof stage.requestFullscreen === "function") {
+          stage.requestFullscreen().catch(() => {
+            // Ignore fullscreen rejection on restricted platforms.
+          });
+        }
+        break;
+      }
+      case "camera-mode":
+        handlers.onCameraMode?.(el.dataset.mode);
+        break;
+      case "pin-digit":
+        handlers.onPinDigit?.(el.dataset.digit);
+        break;
+      case "pin-clear":
+        handlers.onPinClear?.();
+        break;
+      case "pin-backspace":
+        handlers.onPinBackspace?.();
+        break;
+      case "pin-submit":
+        handlers.onPinSubmit?.();
+        break;
+      case "pin-unlock-unconfigured":
+        handlers.onPinUnlockUnconfigured?.();
+        break;
+      case "settings-toggle-lock":
+        handlers.onSettingsToggleLock?.();
+        break;
+      case "settings-theme":
+        handlers.onSettingsTheme?.(el.dataset.value);
+        break;
+      case "settings-lang":
+        handlers.onSettingsLang?.(el.dataset.value);
+        break;
+      case "settings-logout":
+        handlers.onSettingsLogout?.();
+        break;
+      default:
+        break;
+    }
   });
 
-  rootEl.querySelectorAll("[data-modal-slider]").forEach((slider) => {
-    slider.addEventListener("change", () => {
+  rootEl.addEventListener("change", (e) => {
+    const entry = BOUND_MODAL_ROOTS.get(rootEl);
+    if (!entry || !entry.getModalState()) return;
+    const handlers = entry.getHandlers() || {};
+    const target = e.target;
+
+    const slider = target?.closest?.("[data-modal-slider]");
+    if (slider && rootEl.contains(slider)) {
       const kind = slider.dataset.modalSlider;
       const val = Number(slider.value);
       if (kind === "light-brightness") {
@@ -1778,43 +1834,57 @@ export function bindModalEvents(rootEl, modalState, handlers = {}) {
       } else if (kind === "media-volume") {
         handlers.onMediaVolume?.(val);
       }
-    });
-  });
+      return;
+    }
 
-  const searchInput = rootEl.querySelector("[data-modal-input='media-search']");
-  if (searchInput) {
-    searchInput.addEventListener("input", () => {
-      handlers.onMediaSearchDraft?.(searchInput.value);
-    });
-    searchInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        handlers.onMediaSearch?.(searchInput.value);
-      }
-    });
-  }
-
-  const profileSelect = rootEl.querySelector("[data-modal-select='profile']");
-  if (profileSelect) {
-    profileSelect.addEventListener("change", () => {
+    const profileSelect = target?.closest?.("[data-modal-select='profile']");
+    if (profileSelect && rootEl.contains(profileSelect)) {
       handlers.onSettingsProfileChange?.(profileSelect.value);
-    });
-  }
+      return;
+    }
 
-  rootEl.querySelectorAll("[data-modal-check]").forEach((chk) => {
-    chk.addEventListener("change", () => {
+    const chk = target?.closest?.("[data-modal-check]");
+    if (chk && rootEl.contains(chk)) {
       if (chk.dataset.modalCheck === "heartbeat") {
         handlers.onSettingsHeartbeat?.(Boolean(chk.checked));
       } else if (chk.dataset.modalCheck === "wake_lock") {
         handlers.onSettingsWakeLock?.(Boolean(chk.checked));
       }
-    });
+    }
   });
 
-  const videoEl = rootEl.querySelector("video.camera-video");
-  if (videoEl) {
-    videoEl.addEventListener("error", () => {
+  rootEl.addEventListener("input", (e) => {
+    const entry = BOUND_MODAL_ROOTS.get(rootEl);
+    if (!entry || !entry.getModalState()) return;
+    const handlers = entry.getHandlers() || {};
+    const searchInput = e.target?.closest?.("[data-modal-input='media-search']");
+    if (searchInput && rootEl.contains(searchInput)) {
+      handlers.onMediaSearchDraft?.(searchInput.value);
+    }
+  });
+
+  rootEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const entry = BOUND_MODAL_ROOTS.get(rootEl);
+    if (!entry || !entry.getModalState()) return;
+    const handlers = entry.getHandlers() || {};
+    const searchInput = e.target?.closest?.("[data-modal-input='media-search']");
+    if (searchInput && rootEl.contains(searchInput)) {
+      e.preventDefault();
+      handlers.onMediaSearch?.(searchInput.value);
+    }
+  });
+
+  // Video error events do not bubble; capture phase detects HLS playback failures cleanly.
+  rootEl.addEventListener(
+    "error",
+    (e) => {
+      if (!e.target?.matches?.("video.camera-video")) return;
+      const entry = BOUND_MODAL_ROOTS.get(rootEl);
+      if (!entry || !entry.getModalState()) return;
+      const handlers = entry.getHandlers() || {};
       handlers.onCameraMode?.("mjpeg");
-    });
-  }
+    },
+    true
+  );
 }

@@ -169,6 +169,11 @@ def _install_ha_stubs() -> None:
             self._scheduled_callbacks: list[tuple[int, object]] = []
             self.registered_panels: list[dict] = []
             self.removed_panels: list[str] = []
+            self.executor_calls: list[tuple[object, tuple[object, ...]]] = []
+
+        async def async_add_executor_job(self, target, *args):
+            self.executor_calls.append((target, args))
+            return target(*args)
 
     class FakeStore:
         def __init__(self, hass, version: int, key: str) -> None:
@@ -441,6 +446,7 @@ from custom_components.schwirl import (  # noqa: E402
     const,
     http_api,
     presence,
+    scope_policy,
     security,
     services,
     storage,
@@ -1368,7 +1374,7 @@ class TestSchwirlWebsocketAndStructuredValidation(unittest.TestCase):
             self.assertEqual([], conn.errors)
             self.assertEqual(1, len(conn.results))
             _, res = conn.results[0]
-            self.assertEqual("0.6.0", res["integration_version"])
+            self.assertEqual("0.6.1", res["integration_version"])
             self.assertEqual(const.INTEGRATION_VERSION, res["integration_version"])
             self.assertEqual([], res["calendar_entities"])
             self.assertEqual([], res["waste_sensor_candidates"])
@@ -1557,7 +1563,7 @@ class TestMarketplaceManifestAndFrontend(unittest.TestCase):
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(const.VERSION, manifest["version"])
         self.assertEqual(const.INTEGRATION_VERSION, manifest["version"])
-        self.assertEqual("0.6.0", manifest["version"])
+        self.assertEqual("0.6.1", manifest["version"])
         self.assertIn("issue_tracker", manifest)
         self.assertIn("documentation", manifest)
 
@@ -1832,8 +1838,20 @@ class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
             kids = types.SimpleNamespace(id="u_kids", name="Kids", is_admin=False)
             resp_kids = await view.get(_ReqWithUser({}, kids))
             body_kids = json.loads(resp_kids.text)
-            self.assertEqual(["kitchen-mid"], [p["device_id"] for p in body_kids["profiles"]])
-            self.assertIsNone(body_kids["default_profile"])
+            # /api/schwirl/config serves Android v1.1.0 and must NOT filter profiles by hass_user
+            self.assertEqual(
+                ["hallway-main", "kitchen-mid", "bedroom-mini"],
+                [p["device_id"] for p in body_kids["profiles"]],
+            )
+            self.assertIsInstance(body_kids["default_profile"], dict)
+            self.assertEqual("hallway-main", body_kids["default_profile"]["device_id"])
+            self.assertNotIn("kiosk_pin_hash", body_kids)
+            self.assertNotIn("has_global_pin", body_kids)
+            for p in body_kids["profiles"]:
+                self.assertNotIn("kiosk_pin_hash", p)
+                self.assertNotIn("allowed_ha_users", p)
+                self.assertNotIn("enforce_entity_scope", p)
+                self.assertNotIn("has_pin", p)
 
         asyncio.run(_run_clean())
 
@@ -1870,7 +1888,9 @@ class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
             )
 
             # Verify PIN before configured -> configured=False
-            websocket_api.ws_verify_pin(hass, conn, {"id": 2, "type": "schwirl/verify_pin", "pin": "1234"})
+            await websocket_api.ws_verify_pin(
+                hass, conn, {"id": 2, "type": "schwirl/verify_pin", "pin": "1234"}
+            )
             self.assertEqual({"valid": False, "locked_seconds": 0, "configured": False}, conn.results[-1][1])
 
             # Invalid short PIN rejected
@@ -1918,28 +1938,30 @@ class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
             self.assertIn("kiosk_pin_hash", store.config["profiles"][2])
 
             # Profile PIN takes precedence over global PIN for bedroom-mini; hallway-main uses global
-            websocket_api.ws_verify_pin(
+            await websocket_api.ws_verify_pin(
                 hass, conn, {"id": 8, "type": "schwirl/verify_pin", "pin": "5678", "device_id": "bedroom-mini"}
             )
             self.assertTrue(conn.results[-1][1]["valid"])
-            websocket_api.ws_verify_pin(
+            await websocket_api.ws_verify_pin(
                 hass, conn, {"id": 9, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "bedroom-mini"}
             )
             self.assertFalse(conn.results[-1][1]["valid"])
-            websocket_api.ws_verify_pin(
+            await websocket_api.ws_verify_pin(
                 hass, conn, {"id": 10, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "hallway-main"}
             )
             self.assertTrue(conn.results[-1][1]["valid"])
+            self.assertTrue(any(fn is security.hash_pin for fn, _ in hass.executor_calls))
+            self.assertTrue(any(fn is security.verify_pin for fn, _ in hass.executor_calls))
 
             # Rate limiting after 5 failures on hallway-main
             for idx in range(5):
-                websocket_api.ws_verify_pin(
+                await websocket_api.ws_verify_pin(
                     hass, conn, {"id": 20 + idx, "type": "schwirl/verify_pin", "pin": "0000", "device_id": "hallway-main"}
                 )
             self.assertFalse(conn.results[-1][1]["valid"])
             self.assertGreater(conn.results[-1][1]["locked_seconds"], 0)
             # Even correct PIN is blocked while locked out
-            websocket_api.ws_verify_pin(
+            await websocket_api.ws_verify_pin(
                 hass, conn, {"id": 30, "type": "schwirl/verify_pin", "pin": "1234", "device_id": "hallway-main"}
             )
             self.assertFalse(conn.results[-1][1]["valid"])
@@ -2252,6 +2274,400 @@ class TestSchwirlV06SecurityAndWebDashboard(unittest.TestCase):
                             target_exports,
                             f"{js_path.name} imports '{sym}' from {rel_target}, which does not export it",
                         )
+
+    def test_pin_verify_rejects_excessive_iterations_and_target_keyed_lockout(self) -> None:
+        # verify_pin must reject hashes with iterations > 1_000_000 without burning CPU
+        self.assertFalse(security.verify_pin("1234", "pbkdf2_sha256$1000001$aa$bb"))
+        self.assertFalse(security.verify_pin("1234", "pbkdf2_sha256$0$aa$bb"))
+
+        async def _run() -> None:
+            websocket_api._PIN_RATE_LIMITER.reset()
+            hass = HomeAssistant()
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {"entry_1": {"store": store, "presence": tracker}}
+
+            admin = types.SimpleNamespace(id="u_admin", name="Sam", is_admin=True)
+            admin_conn = _FakeWsConnection(user=admin)
+            await websocket_api.ws_pin_set(
+                hass, admin_conn, {"id": 1, "type": "schwirl/pin/set", "pin": "4321"}
+            )
+            await websocket_api.ws_pin_set(
+                hass,
+                admin_conn,
+                {"id": 2, "type": "schwirl/pin/set", "pin": "8765", "device_id": "bedroom-mini"},
+            )
+            self.assertEqual(2, sum(1 for fn, _ in hass.executor_calls if fn is security.hash_pin))
+
+            # Rotating fake/unconfigured device_ids and users share the single ("global",) lockout key
+            rotating_users = [
+                types.SimpleNamespace(id="u_1", name="One", is_admin=False),
+                types.SimpleNamespace(id="u_2", name="Two", is_admin=False),
+                None,
+                types.SimpleNamespace(id="u_3", name="Three", is_admin=False),
+                types.SimpleNamespace(id="u_4", name="Four", is_admin=False),
+            ]
+            fake_devices = ["fake-dev-1", "fake-dev-2", None, "hallway-main", "fake-dev-3"]
+            for idx, (user_obj, dev_id) in enumerate(zip(rotating_users, fake_devices)):
+                conn = _FakeWsConnection(user=user_obj)
+                await websocket_api.ws_verify_pin(
+                    hass,
+                    conn,
+                    {
+                        "id": 100 + idx,
+                        "type": "schwirl/verify_pin",
+                        "pin": "0000",
+                        "device_id": dev_id,
+                    },
+                )
+                _, res = conn.results[-1]
+                self.assertFalse(res["valid"])
+                if idx < const.PIN_MAX_ATTEMPTS - 1:
+                    self.assertEqual(0, res["locked_seconds"])
+                else:
+                    self.assertGreater(res["locked_seconds"], 0)
+
+            # A new fake device_id and new user is STILL locked out even with the valid global PIN
+            attacker_conn = _FakeWsConnection(
+                user=types.SimpleNamespace(id="u_99", name="Attacker", is_admin=False)
+            )
+            await websocket_api.ws_verify_pin(
+                hass,
+                attacker_conn,
+                {
+                    "id": 200,
+                    "type": "schwirl/verify_pin",
+                    "pin": "4321",
+                    "device_id": "fake-dev-99",
+                },
+            )
+            self.assertFalse(attacker_conn.results[-1][1]["valid"])
+            self.assertGreater(attacker_conn.results[-1][1]["locked_seconds"], 0)
+
+            # Profile with its own kiosk_pin_hash ("bedroom-mini") uses ("profile", "bedroom-mini")
+            profile_conn = _FakeWsConnection(user=None)
+            await websocket_api.ws_verify_pin(
+                hass,
+                profile_conn,
+                {
+                    "id": 201,
+                    "type": "schwirl/verify_pin",
+                    "pin": "8765",
+                    "device_id": "bedroom-mini",
+                },
+            )
+            self.assertTrue(profile_conn.results[-1][1]["valid"])
+            self.assertEqual(0, profile_conn.results[-1][1]["locked_seconds"])
+            self.assertTrue(any(fn is security.verify_pin for fn, _ in hass.executor_calls))
+            tracker.stop()
+
+        asyncio.run(_run())
+
+    def test_scope_policy_matrix_and_websocket_enforcement(self) -> None:
+        async def _run() -> None:
+            hass = HomeAssistant()
+            hass.config_entries.set_entries(
+                const.MUSIC_ASSISTANT_DOMAIN,
+                [types.SimpleNamespace(entry_id="ma_live_01", title="Music Assistant", disabled_by=None)],
+            )
+            store = storage.SchwirlConfigStore(hass)
+            await store.async_load()
+            cfg = store.config
+            cfg["theme"]["theme_entity_id"] = "input_select.theme_mode"
+            cfg["theme"]["brightness_entity_id"] = "input_number.panel_brightness"
+            cfg["theme"]["lux_sensor_entity_id"] = "sensor.hall_lux"
+            cfg["doorbell"]["default_camera_entity_id"] = "camera.front_door"
+            cfg["intercom"]["global_dnd_entity_id"] = "input_boolean.global_dnd"
+
+            kids_profile = cfg["profiles"][2]  # bedroom-mini
+            kids_profile["allowed_ha_users"] = ["u_kids"]
+            kids_profile["enforce_entity_scope"] = True
+            kids_profile["dnd_entity_id"] = "input_boolean.bedroom_dnd"
+            kids_profile["pages"][0]["tiles"].extend(
+                [
+                    {
+                        "type": "light",
+                        "id": "kids_lamp",
+                        "label": "Kids Lamp",
+                        "entity_id": "light.kids_lamp",
+                    },
+                    {
+                        "type": "switch",
+                        "id": "kids_fan",
+                        "label": "Kids Fan",
+                        "entity_id": "switch.kids_fan",
+                    },
+                    {
+                        "type": "climate",
+                        "id": "kids_heat",
+                        "label": "Kids Heater",
+                        "entity_id": "climate.kids_room",
+                    },
+                    {
+                        "type": "scene",
+                        "id": "kids_scene",
+                        "label": "Bedtime Scene",
+                        "entity_id": "scene.kids_bedtime",
+                    },
+                    {
+                        "type": "scene",
+                        "id": "kids_script",
+                        "label": "Nightlight Script",
+                        "entity_id": "script.kids_nightlight",
+                    },
+                    {
+                        "type": "media",
+                        "id": "kids_speaker",
+                        "label": "Kids Speaker",
+                        "entity_id": "media_player.kids_room",
+                        "group_members": ["media_player.kids_bath"],
+                    },
+                    {
+                        "type": "calendar",
+                        "id": "kids_cal",
+                        "label": "Kids Calendar",
+                        "calendars": [{"entity_id": "calendar.kids_school"}],
+                        "waste_sensors": [{"entity_id": "sensor.waste_paper"}],
+                    },
+                    {
+                        "type": "camera",
+                        "id": "kids_cam",
+                        "label": "Nursery Cam",
+                        "entity_id": "camera.nursery",
+                    },
+                    {
+                        "type": "intercom_shortcut",
+                        "id": "kids_broadcast",
+                        "label": "Broadcast",
+                        "action": "broadcast",
+                    },
+                ]
+            )
+            # Also add a weather sensor on the existing weather_clock tile
+            kids_profile["pages"][0]["tiles"][0]["weather_entity_id"] = "weather.home"
+            kids_profile["pages"][0]["tiles"][0]["indoor_temp_entity_id"] = "sensor.kids_temp"
+
+            self.assertTrue((await store.async_save(cfg)).is_valid)
+            tracker = presence.SchwirlPresenceTracker(hass, offline_timeout_seconds=90)
+            tracker.start(store.profile_device_ids())
+            hass.data[const.DOMAIN] = {"entry_1": {"store": store, "presence": tracker}}
+
+            scope = scope_policy.build_profile_scope(kids_profile, cfg, hass)
+            self.assertEqual(
+                frozenset({"camera.nursery", "camera.front_door"}),
+                scope.camera_entities,
+            )
+            self.assertTrue(
+                {
+                    "light.kids_lamp",
+                    "switch.kids_fan",
+                    "climate.kids_room",
+                    "scene.kids_bedtime",
+                    "script.kids_nightlight",
+                    "media_player.kids_room",
+                    "media_player.kids_bath",
+                    "calendar.kids_school",
+                    "sensor.waste_paper",
+                    "camera.nursery",
+                    "camera.front_door",
+                    "weather.home",
+                    "sensor.kids_temp",
+                    "input_boolean.bedroom_dnd",
+                    "input_select.theme_mode",
+                    "input_number.panel_brightness",
+                    "sensor.hall_lux",
+                }.issubset(scope.readable_entities)
+            )
+
+            # script.evil + allowed light -> rejected
+            self.assertIsNotNone(
+                scope.check_call(
+                    "light",
+                    "turn_on",
+                    {},
+                    {"entity_id": ["light.kids_lamp", "script.evil"]},
+                )
+            )
+            self.assertIsNotNone(
+                scope.check_call(
+                    "script",
+                    "turn_on",
+                    {},
+                    {"entity_id": ["script.kids_nightlight", "script.evil"]},
+                )
+            )
+            self.assertIsNotNone(
+                scope.check_call(
+                    "light",
+                    "turn_on",
+                    {"entity_id": "script.evil"},
+                    {"entity_id": "light.kids_lamp"},
+                )
+            )
+            # Unlisted domain/service (e.g. homeassistant.turn_on, camera.snapshot) -> rejected
+            self.assertIsNotNone(
+                scope.check_call("homeassistant", "turn_on", {}, {"entity_id": "light.kids_lamp"})
+            )
+            self.assertIsNotNone(
+                scope.check_call("camera", "snapshot", {}, {"entity_id": "camera.nursery"})
+            )
+            # Cross-room entity -> rejected
+            self.assertIsNotNone(
+                scope.check_call("light", "turn_on", {}, {"entity_id": "light.hallway"})
+            )
+            # Allowed tile service calls pass
+            self.assertIsNone(
+                scope.check_call("light", "toggle", {}, {"entity_id": "light.kids_lamp"})
+            )
+            self.assertIsNone(
+                scope.check_call("climate", "set_temperature", {"temperature": 21}, {"entity_id": "climate.kids_room"})
+            )
+            self.assertIsNone(
+                scope.check_call("scene", "turn_on", {}, {"entity_id": "scene.kids_bedtime"})
+            )
+            self.assertIsNone(
+                scope.check_call("script", "turn_on", {}, {"entity_id": "script.kids_nightlight"})
+            )
+            self.assertIsNone(
+                scope.check_call("calendar", "get_events", {}, {"entity_id": "calendar.kids_school"})
+            )
+            self.assertIsNone(
+                scope.check_call("input_boolean", "toggle", {}, {"entity_id": "input_boolean.bedroom_dnd"})
+            )
+            self.assertIsNone(
+                scope.check_call("music_assistant", "play_media", {}, {"entity_id": "media_player.kids_room"})
+            )
+            self.assertIsNone(
+                scope.check_call("music_assistant", "get_queue", {}, {"entity_id": "media_player.kids_room"})
+            )
+
+            # media_player.join subset check
+            self.assertIsNone(
+                scope.check_call(
+                    "media_player",
+                    "join",
+                    {"group_members": ["media_player.kids_bath"]},
+                    {"entity_id": "media_player.kids_room"},
+                )
+            )
+            self.assertIsNotNone(
+                scope.check_call(
+                    "media_player",
+                    "join",
+                    {"group_members": ["media_player.master_bedroom"]},
+                    {"entity_id": "media_player.kids_room"},
+                )
+            )
+            self.assertIsNotNone(
+                scope.check_call(
+                    "media_player",
+                    "join",
+                    {"group_members": []},
+                    {"entity_id": "media_player.kids_room"},
+                )
+            )
+
+            # schwirl.broadcast forced from_display_name & allow_broadcast check
+            kids_user = types.SimpleNamespace(id="u_kids", name="Kids", is_admin=False)
+            kids_conn = _FakeWsConnection(user=kids_user)
+
+            # Peer with allow_broadcast=True succeeds and forces from_display_name
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 1,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "schwirl",
+                    "service": "broadcast",
+                    "service_data": {
+                        "target_device_id": "kitchen-mid",
+                        "from_display_name": "Spoofed Admin",
+                    },
+                },
+            )
+            self.assertEqual([], kids_conn.errors)
+            self.assertEqual("Bedroom Mini", hass.services.calls[-1]["service_data"]["from_display_name"])
+            self.assertEqual("kitchen-mid", hass.services.calls[-1]["service_data"]["target_device_id"])
+
+            # Peer with allow_broadcast=False ("bedroom-mini") is REJECTED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 2,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "schwirl",
+                    "service": "broadcast",
+                    "service_data": {"target_device_id": "bedroom-mini"},
+                },
+            )
+            self.assertEqual((2, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # script.evil + allowed light via WS -> REJECTED
+            await websocket_api.ws_dashboard_call_service(
+                hass,
+                kids_conn,
+                {
+                    "id": 3,
+                    "type": "schwirl/dashboard/call_service",
+                    "device_id": "bedroom-mini",
+                    "domain": "light",
+                    "service": "turn_on",
+                    "target": {"entity_id": ["light.kids_lamp", "script.evil"]},
+                },
+            )
+            self.assertEqual((3, "unauthorized"), kids_conn.errors[-1][:2])
+
+            # toggle_dnd falls back to intercom.global_dnd_entity_id when profile dnd_entity_id is None
+            fallback_profile = {
+                "device_id": "guest-panel",
+                "display_name": "Guest Panel",
+                "dnd_entity_id": None,
+                "pages": [
+                    {
+                        "id": "main",
+                        "title": "Main",
+                        "tiles": [
+                            {
+                                "type": "intercom_shortcut",
+                                "id": "dnd",
+                                "label": "DND",
+                                "action": "toggle_dnd",
+                            }
+                        ],
+                    }
+                ],
+            }
+            fallback_scope = scope_policy.build_profile_scope(fallback_profile, cfg, hass)
+            self.assertIsNone(
+                fallback_scope.check_call(
+                    "input_boolean",
+                    "toggle",
+                    {},
+                    {"entity_id": "input_boolean.global_dnd"},
+                )
+            )
+            self.assertIsNotNone(
+                fallback_scope.check_call("schwirl", "broadcast", {"target_device_id": "all"}, {})
+            )
+            tracker.stop()
+
+        asyncio.run(_run())
+
+    def test_pwa_manifest_and_service_worker_static_checks(self) -> None:
+        app_dir = REPO_ROOT / "custom_components" / "schwirl" / "frontend" / "app"
+        manifest = json.loads((app_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
+        self.assertTrue(
+            str(manifest.get("start_url", "")).endswith("index.html"),
+            f"Expected manifest start_url to end with index.html, got {manifest.get('start_url')!r}",
+        )
+        sw_js = (app_dir / "sw.js").read_text(encoding="utf-8")
+        self.assertIn("ignoreSearch", sw_js)
 
 
 if __name__ == "__main__":

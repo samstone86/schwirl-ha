@@ -71,7 +71,7 @@ def verify_pin(pin: str, encoded: str) -> bool:
         return False
     try:
         iterations = int(iter_str)
-        if iterations <= 0:
+        if iterations <= 0 or iterations > 1_000_000:
             return False
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(hash_hex)

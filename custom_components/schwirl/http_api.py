@@ -10,7 +10,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import API_CONFIG_PATH, MUSIC_ASSISTANT_DOMAIN
-from .security import filter_config_for_user, strip_internal_fields_for_android
+from .security import strip_internal_fields_for_android
 from .storage import SchwirlConfigStore
 
 
@@ -252,16 +252,7 @@ class SchwirlConfigView(HomeAssistantView):
             if isinstance(app, dict):
                 hass = app.get("hass")
 
-        hass_user = (
-            request.get("hass_user")
-            if hasattr(request, "get") and callable(request.get)
-            else getattr(request, "hass_user", None)
-        )
-        source_config = self._store.config
-        if hass_user is not None:
-            source_config = filter_config_for_user(source_config, hass_user)
-
-        served_config = resolve_served_config(source_config, hass)
+        served_config = resolve_served_config(self._store.config, hass)
         current_etag = SchwirlConfigStore.compute_etag(served_config)
         client_etag = request.headers.get("If-None-Match")
         if client_etag and client_etag.strip() == current_etag:

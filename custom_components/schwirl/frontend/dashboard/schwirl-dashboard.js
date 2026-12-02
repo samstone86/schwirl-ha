@@ -21,6 +21,9 @@ import {
   applyAccentSeed,
   escapeHtml,
   normalizeCalendarEvents,
+  parseMaLibrary,
+  parseMaQueue,
+  parseMaSearch,
   resolveEffectiveTheme,
   resolveViewportClass,
 } from "./state-helpers.js";
@@ -33,9 +36,11 @@ const STORAGE_KEYS = {
   themeOverride: "schwirl_dashboard_theme",
   heartbeat: "schwirl_dashboard_heartbeat",
   wakeLock: "schwirl_dashboard_wake_lock",
+  kioskLock: "schwirl_dashboard_kiosk_lock",
 };
 
 const EXTRA_STYLES = `
+  #shell { width: 100%; min-height: 100%; }
   .icon-btn--sm { width: 36px; height: 36px; }
   .tile__title-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .tile__temp-badge { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -145,8 +150,9 @@ class SchwirlDashboardPanel extends HTMLElement {
 
     this._config = null;
     this._user = null;
+    this._bootstrapUser = null;
     this._hasGlobalPin = false;
-    this._integrationVersion = "0.6.0";
+    this._integrationVersion = "0.6.1";
     this._musicAssistantEntries = [];
     this._states = {};
     this._connectionStatus = "disconnected";
@@ -154,9 +160,13 @@ class SchwirlDashboardPanel extends HTMLElement {
     this._loadError = "";
 
     this._urlParams = this._readUrlParams();
+    const storedLock = this._readStoredKioskLock();
     this._selectedDeviceId =
       this._urlParams.deviceId || safeReadStorage(STORAGE_KEYS.deviceId) || "";
-    this._isLocked = this._urlParams.lock;
+    if (this._urlParams.lock) {
+      this._writeStoredKioskLock(true, this._selectedDeviceId);
+    }
+    this._isLocked = Boolean(storedLock?.locked || this._urlParams.lock);
     this._selectedPageId = "";
 
     this._themeOverride = safeReadStorage(STORAGE_KEYS.themeOverride) || "adaptive";
@@ -178,6 +188,16 @@ class SchwirlDashboardPanel extends HTMLElement {
     this._alerts = [];
     this._toast = null;
     this._recentlyActivatedSceneId = null;
+    this._relevantEntityIds = new Set();
+    this._sliderDragging = false;
+    this._deferredModalRender = false;
+    this._pendingRender = { shell: false, modal: false, overlay: false, toast: false };
+    this._rafId = null;
+    this._domInitialized = false;
+    this._shellEl = null;
+    this._modalEl = null;
+    this._overlayEl = null;
+    this._toastEl = null;
 
     this._authState = {
       showLlat: false,
@@ -211,6 +231,53 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._closeModal();
       }
     };
+    this._boundPointerEndHandler = () => this._clearSliderDragging();
+    this._ensureShadowDom();
+  }
+
+  _clearSliderDragging() {
+    if (!this._sliderDragging) return;
+    this._sliderDragging = false;
+    if (this._deferredModalRender) {
+      this._deferredModalRender = false;
+      if (
+        this._modal &&
+        (this._modal.type === "light" || this._modal.type === "climate" || this._modal.type === "media")
+      ) {
+        this._scheduleRender({ modal: true });
+      }
+    }
+  }
+
+  _readStoredKioskLock() {
+    const raw = safeReadStorage(STORAGE_KEYS.kioskLock);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.locked === true) {
+        return {
+          locked: true,
+          device_id: typeof parsed.device_id === "string" ? parsed.device_id : "",
+        };
+      }
+    } catch (_err) {
+      // Ignore malformed storage entry.
+    }
+    return null;
+  }
+
+  _writeStoredKioskLock(locked, deviceId = "") {
+    if (locked) {
+      safeWriteStorage(
+        STORAGE_KEYS.kioskLock,
+        JSON.stringify({
+          locked: true,
+          device_id: String(deviceId || this._selectedDeviceId || ""),
+        })
+      );
+    } else {
+      safeWriteStorage(STORAGE_KEYS.kioskLock, null);
+    }
   }
 
   _readUrlParams() {
@@ -262,11 +329,31 @@ class SchwirlDashboardPanel extends HTMLElement {
 
   connectedCallback() {
     this._isStandalone = this.hasAttribute("standalone");
+    if (!this._client || this._client.isDestroyed?.()) {
+      this._client = new SchwirlHaClient();
+      this._unsubs = [];
+      if (this._hass) {
+        this._client.setHass(this._hass);
+      }
+    }
+
+    const urlParams = this._readUrlParams();
+    if (urlParams.lock) {
+      this._writeStoredKioskLock(true, urlParams.deviceId || this._selectedDeviceId);
+    }
+    const storedLock = this._readStoredKioskLock();
+    if (storedLock?.locked || urlParams.lock) {
+      this._isLocked = true;
+    }
+
+    this._ensureShadowDom();
     this._attachClientListeners();
     this._setupResizeObserver();
     this._startClockAndCameraTimers();
     document.addEventListener("visibilitychange", this._boundVisibilityHandler);
     document.addEventListener("keydown", this._boundKeydownHandler);
+    window.addEventListener("pointerup", this._boundPointerEndHandler);
+    window.addEventListener("pointercancel", this._boundPointerEndHandler);
 
     if (this._wakeLockEnabled) {
       this._acquireWakeLock();
@@ -277,11 +364,25 @@ class SchwirlDashboardPanel extends HTMLElement {
     } else if (this._hass && !this._booted) {
       this._bootHaPanel();
     } else {
-      this._render();
+      this._scheduleRender({
+        shell: true,
+        modal: Boolean(this._modal),
+        overlay: Boolean(this._doorbell),
+      });
     }
   }
 
   disconnectedCallback() {
+    if (this._rafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._rafId);
+      } else {
+        clearTimeout(this._rafId);
+      }
+      this._rafId = null;
+    }
+    this._pendingRender = { shell: false, modal: false, overlay: false, toast: false };
+
     this._unsubs.forEach((u) => {
       try {
         u();
@@ -308,24 +409,127 @@ class SchwirlDashboardPanel extends HTMLElement {
     this._releaseWakeLock();
     document.removeEventListener("visibilitychange", this._boundVisibilityHandler);
     document.removeEventListener("keydown", this._boundKeydownHandler);
+    window.removeEventListener("pointerup", this._boundPointerEndHandler);
+    window.removeEventListener("pointercancel", this._boundPointerEndHandler);
     this._client.destroy();
+  }
+
+  _rebuildRelevantEntityIds() {
+    const ids = new Set();
+    const addId = (val) => {
+      if (typeof val === "string" && val.trim()) {
+        ids.add(val.trim());
+      }
+    };
+    const addTileEntities = (tile) => {
+      if (!tile || typeof tile !== "object") return;
+      addId(tile.entity_id);
+      addId(tile.weather_entity_id);
+      addId(tile.indoor_temp_entity_id);
+      if (Array.isArray(tile.group_members)) {
+        tile.group_members.forEach(addId);
+      }
+      if (Array.isArray(tile.calendars)) {
+        tile.calendars.forEach((c) => addId(c?.entity_id));
+      }
+      if (Array.isArray(tile.waste_sensors)) {
+        tile.waste_sensors.forEach((w) => addId(w?.entity_id));
+      }
+    };
+
+    const profile = this._activeProfile();
+    if (profile) {
+      addId(profile.dnd_entity_id);
+      let needsAutoWaste = false;
+      let needsAutoCal = false;
+      for (const pg of profile.pages || []) {
+        for (const tile of pg?.tiles || []) {
+          addTileEntities(tile);
+          if (tile?.type === "calendar") {
+            if (!Array.isArray(tile.waste_sensors) || tile.waste_sensors.length === 0) {
+              needsAutoWaste = true;
+            }
+            if (!Array.isArray(tile.calendars) || tile.calendars.length === 0) {
+              needsAutoCal = true;
+            }
+          }
+        }
+      }
+      if (needsAutoWaste || needsAutoCal) {
+        for (const [eid, st] of Object.entries(this._states || {})) {
+          if (needsAutoCal && eid.startsWith("calendar.")) {
+            ids.add(eid);
+          } else if (needsAutoWaste && eid.startsWith("sensor.")) {
+            const attrs = st?.attributes || {};
+            if ("daysTo" in attrs || "days_to" in attrs || "types" in attrs) {
+              ids.add(eid);
+            }
+          }
+        }
+      }
+    }
+
+    const theme = this._config?.theme;
+    if (theme && typeof theme === "object") {
+      addId(theme.theme_entity_id);
+      addId(theme.brightness_entity_id);
+      addId(theme.lux_sensor_entity_id);
+    }
+
+    addId(this._config?.intercom?.global_dnd_entity_id);
+    addId(this._config?.doorbell?.default_camera_entity_id);
+    if (this._modal?.tile) {
+      addTileEntities(this._modal.tile);
+    }
+
+    this._relevantEntityIds = ids;
   }
 
   _attachClientListeners() {
     if (this._unsubs.length > 0) return;
 
     this._unsubs.push(
-      this._client.onStateChange((states) => {
-        this._states = states || {};
+      this._client.onStateChange((statesOrChanged, maybeChangedIds) => {
+        const changedIds =
+          statesOrChanged instanceof Set ? statesOrChanged : maybeChangedIds;
+        this._states =
+          statesOrChanged instanceof Set
+            ? this._client.getStates()
+            : statesOrChanged || this._client.getStates() || {};
+
+        if (changedIds instanceof Set) {
+          let hasRelevant = false;
+          for (const id of changedIds) {
+            if (this._relevantEntityIds.has(id)) {
+              hasRelevant = true;
+              break;
+            }
+          }
+          if (!hasRelevant) {
+            return;
+          }
+        }
+
         this._applyTheme();
-        this._render({ preserveInputs: true });
+
+        const isStateSyncedModal =
+          Boolean(this._modal) &&
+          (this._modal.type === "light" ||
+            this._modal.type === "climate" ||
+            this._modal.type === "media");
+        const shouldRenderModal = isStateSyncedModal && !this._sliderDragging;
+        if (isStateSyncedModal && this._sliderDragging) {
+          this._deferredModalRender = true;
+        }
+
+        this._scheduleRender({ shell: true, modal: shouldRenderModal });
       }),
       this._client.onConnectionChange((status) => {
         this._connectionStatus = status;
         if (status === "auth_required" || status === "auth_error") {
           this._loading = false;
         }
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ shell: true });
       }),
       this._client.onEvent("schwirl_config_updated", (evt) => {
         const activeId = this._activeProfile()?.device_id;
@@ -340,10 +544,22 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._handleSchwirlAlert(evt);
       })
     );
+
+    if (typeof this._client.onSignedUrlReady === "function") {
+      this._unsubs.push(
+        this._client.onSignedUrlReady(() => {
+          const needOverlay = Boolean(
+            this._doorbell && !this._overlayEl?.querySelector("img.doorbell-card__media")
+          );
+          this._scheduleRender({ shell: true, modal: true, overlay: needOverlay });
+        })
+      );
+    }
   }
 
   _setupResizeObserver() {
     if (typeof ResizeObserver === "undefined") return;
+    this._resizeObserver?.disconnect();
     this._resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       const nextWidth = Math.round(entry?.contentRect?.width || this.clientWidth || window.innerWidth);
@@ -358,11 +574,12 @@ class SchwirlDashboardPanel extends HTMLElement {
 
       const nextTwoCol = this._viewportWidth >= 700;
       const nextCompactTabs = this._viewportWidth <= 460;
-      if (
-        prevClass !== this._viewportClass ||
-        (this._modal && (prevTwoCol !== nextTwoCol || prevCompactTabs !== nextCompactTabs))
-      ) {
-        this._render({ preserveInputs: true });
+      const classChanged = prevClass !== this._viewportClass;
+      const modalChanged = Boolean(
+        this._modal && (prevTwoCol !== nextTwoCol || prevCompactTabs !== nextCompactTabs)
+      );
+      if (classChanged || modalChanged) {
+        this._scheduleRender({ shell: classChanged, modal: modalChanged });
       }
     });
     this._resizeObserver.observe(this);
@@ -380,10 +597,13 @@ class SchwirlDashboardPanel extends HTMLElement {
       const hasCamTile = Boolean(page?.tiles?.some((t) => t.type === "camera"));
       const camModalSnap =
         this._modal?.type === "camera" && this._modal.streamMode === "snapshot";
-      if (hasCamTile || camModalSnap || this._doorbell) {
+      if (hasCamTile || camModalSnap) {
         this._cameraRefreshTick += 1;
         if (!this._modal || camModalSnap) {
-          this._render({ preserveInputs: true });
+          this._scheduleRender({
+            shell: hasCamTile && !this._modal,
+            modal: camModalSnap,
+          });
         }
       }
     }, 10_000);
@@ -413,7 +633,7 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._activePage()?.tiles?.some((t) => t.type === "weather_clock")
       );
       if (hasWeatherClock) {
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ shell: true });
       }
     }
   }
@@ -426,7 +646,7 @@ class SchwirlDashboardPanel extends HTMLElement {
   async _bootStandalone() {
     this._booted = true;
     this._loading = true;
-    this._render();
+    this._scheduleRender({ shell: true });
 
     try {
       const oauthResult = await this._client.handleOAuthCallback();
@@ -436,7 +656,7 @@ class SchwirlDashboardPanel extends HTMLElement {
           this._authState.targetDeviceId = oauthResult.deviceId;
         }
         if (oauthResult.lock) {
-          this._isLocked = true;
+          this._setKioskLocked(true);
         }
         if (!oauthResult.ok) {
           const t = createTranslator(this._resolvedLang());
@@ -445,7 +665,7 @@ class SchwirlDashboardPanel extends HTMLElement {
           });
           this._loading = false;
           this._connectionStatus = "auth_error";
-          this._render();
+          this._scheduleRender({ shell: true });
           return;
         }
       }
@@ -453,14 +673,14 @@ class SchwirlDashboardPanel extends HTMLElement {
       if (!this._client.hasStandaloneAuth()) {
         this._loading = false;
         this._connectionStatus = "auth_required";
-        this._render();
+        this._scheduleRender({ shell: true });
         return;
       }
 
       const connected = await this._client.connectStandalone();
       if (!connected) {
         this._loading = false;
-        this._render();
+        this._scheduleRender({ shell: true });
         return;
       }
 
@@ -469,19 +689,20 @@ class SchwirlDashboardPanel extends HTMLElement {
       this._loading = false;
       this._authState.error = err?.message || "Connection failed";
       this._connectionStatus = "auth_error";
-      this._render();
+      this._scheduleRender({ shell: true });
     }
   }
 
   async _loadBootstrap() {
     this._loading = true;
     this._loadError = "";
-    this._render();
+    this._scheduleRender({ shell: true });
 
     try {
       const data = await this._client.bootstrap();
       this._config = data?.config || null;
-      this._user = data?.user || null;
+      this._bootstrapUser = data?.user || null;
+      this._user = this._bootstrapUser;
       this._hasGlobalPin = Boolean(data?.has_global_pin);
       if (data?.integration_version) {
         this._integrationVersion = String(data.integration_version);
@@ -491,15 +712,16 @@ class SchwirlDashboardPanel extends HTMLElement {
         : [];
       this._states = this._client.getStates();
       this._ensureValidSelections();
+      this._rebuildRelevantEntityIds();
       this._loading = false;
       this._applyTheme();
       this._configureHeartbeatTimer();
-      this._render();
+      this._scheduleRender({ shell: true, modal: Boolean(this._modal) });
       await this._refreshCalendars();
     } catch (err) {
       this._loading = false;
       this._loadError = err?.message || "Failed to load Schwirl dashboard";
-      this._render();
+      this._scheduleRender({ shell: true });
     }
   }
 
@@ -682,7 +904,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       errorMessage: failedKeys.length ? failedKeys.join(", ") : null,
       lastUpdatedMs: Date.now(),
     };
-    this._render({ preserveInputs: true });
+    this._scheduleRender({ shell: true, modal: this._modal?.type === "calendar" });
   }
 
   _handleDoorbellRing(evt) {
@@ -697,10 +919,10 @@ class SchwirlDashboardPanel extends HTMLElement {
     if (dismissSec > 0) {
       this._doorbellTimer = window.setTimeout(() => {
         this._doorbell = null;
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ overlay: true });
       }, dismissSec * 1000);
     }
-    this._render({ preserveInputs: true });
+    this._scheduleRender({ overlay: true });
   }
 
   _handleSchwirlAlert(evt) {
@@ -720,7 +942,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       },
       ...this._alerts.slice(0, 4),
     ];
-    this._render({ preserveInputs: true });
+    this._scheduleRender({ shell: true });
   }
 
   _showToast(message) {
@@ -728,9 +950,9 @@ class SchwirlDashboardPanel extends HTMLElement {
     clearTimeout(this._toastTimer);
     this._toastTimer = window.setTimeout(() => {
       this._toast = null;
-      this._render({ preserveInputs: true });
+      this._scheduleRender({ toast: true });
     }, 3500);
-    this._render({ preserveInputs: true });
+    this._scheduleRender({ toast: true });
   }
 
   async _callTileService(domain, service, serviceData = {}, target = null, returnResponse = false) {
@@ -778,9 +1000,9 @@ class SchwirlDashboardPanel extends HTMLElement {
       clearTimeout(this._sceneTimer);
       this._sceneTimer = window.setTimeout(() => {
         this._recentlyActivatedSceneId = null;
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ shell: true });
       }, 1500);
-      this._render({ preserveInputs: true });
+      this._scheduleRender({ shell: true });
       return;
     }
 
@@ -792,21 +1014,23 @@ class SchwirlDashboardPanel extends HTMLElement {
 
     if (action === "intercom-shortcut") {
       const profile = this._activeProfile();
-      if (tile.action === "toggle_dnd") {
+      const tileAction = tile.action || "call";
+      if (tileAction === "toggle_dnd") {
         const dndId = profile?.dnd_entity_id || this._config?.intercom?.global_dnd_entity_id;
         if (dndId) {
-          await this._callTileService("input_boolean", "toggle", {}, { entity_id: dndId });
+          const dndDomain = dndId.split(".")[0] || "input_boolean";
+          await this._callTileService(dndDomain, "toggle", {}, { entity_id: dndId });
         }
         return;
       }
-      if (tile.action === "broadcast" || tile.action === "call") {
+      if (tileAction === "broadcast" || tileAction === "call") {
         await this._callTileService("schwirl", "broadcast", {
           target_device_id: tile.target_device_id || "all",
           from_display_name: profile?.display_name || "Schwirl Web",
         });
         const t = createTranslator(this._resolvedLang());
         this._showToast(
-          tile.action === "broadcast" ? t("tile.intercom_broadcast") : t("tile.intercom_call")
+          tileAction === "broadcast" ? t("tile.intercom_broadcast") : t("tile.intercom_call")
         );
       }
       return;
@@ -821,7 +1045,8 @@ class SchwirlDashboardPanel extends HTMLElement {
     if (!tile) return;
     if (tile.type === "light" || tile.type === "climate") {
       this._modal = { type: tile.type, tile };
-      this._render();
+      this._rebuildRelevantEntityIds();
+      this._scheduleRender({ modal: true });
       return;
     }
 
@@ -830,7 +1055,7 @@ class SchwirlDashboardPanel extends HTMLElement {
         type: "media",
         tile,
         activeTab: "player",
-        maQueue: [],
+        maQueue: null,
         maLibrary: [],
         maLibraryType: "playlist",
         maSearchQuery: "",
@@ -840,7 +1065,8 @@ class SchwirlDashboardPanel extends HTMLElement {
           tile.music_assistant_enabled === false ||
           this._config?.music_assistant?.enabled === false,
       };
-      this._render();
+      this._rebuildRelevantEntityIds();
+      this._scheduleRender({ modal: true });
       if (!this._modal.maUnavailable) {
         this._loadMusicAssistantData(tile);
       }
@@ -859,7 +1085,8 @@ class SchwirlDashboardPanel extends HTMLElement {
         selectedDate: localDateIso(now),
         expandedEventId: null,
       };
-      this._render();
+      this._rebuildRelevantEntityIds();
+      this._scheduleRender({ modal: true });
       this._refreshCalendars();
       return;
     }
@@ -869,64 +1096,96 @@ class SchwirlDashboardPanel extends HTMLElement {
     }
   }
 
-  async _openCameraModal(tile) {
-    const initialMode = tile.stream_type === "mjpeg" ? "mjpeg" : "hls";
-    const presetHls = tile.live_stream_url ? this._client.getAuthUrl(tile.live_stream_url) : null;
-    this._modal = {
-      type: "camera",
-      tile,
-      streamMode: presetHls ? "hls" : initialMode,
-      hlsUrl: presetHls,
-    };
-    this._cameraRefreshTick += 1;
-    this._render();
-
-    if (!presetHls && initialMode === "hls" && tile.entity_id) {
-      try {
-        const res = await this._client.callWS({
-          type: "camera/stream",
-          entity_id: tile.entity_id,
-        });
-        if (this._modal?.type === "camera" && this._modal.tile?.entity_id === tile.entity_id) {
-          if (res?.url) {
-            this._modal = {
-              ...this._modal,
-              hlsUrl: this._client.getAuthUrl(res.url),
-              streamMode: "hls",
-            };
-          } else {
-            this._modal = { ...this._modal, streamMode: "mjpeg" };
-          }
-          this._render();
-        }
-      } catch (_err) {
-        if (this._modal?.type === "camera" && this._modal.tile?.entity_id === tile.entity_id) {
+  async _fetchCameraHlsUrl(tile) {
+    if (!tile?.entity_id) return;
+    try {
+      const res = await this._client.callWS({
+        type: "camera/stream",
+        entity_id: tile.entity_id,
+      });
+      let resolvedUrl = res?.url ? this._client.getAuthUrl(res.url) : "";
+      if (res?.url && !resolvedUrl && typeof this._client.signPath === "function") {
+        resolvedUrl = await this._client.signPath(res.url);
+      }
+      if (this._modal?.type === "camera" && this._modal.tile?.entity_id === tile.entity_id) {
+        if (resolvedUrl) {
+          this._modal = {
+            ...this._modal,
+            hlsUrl: resolvedUrl,
+            streamMode: "hls",
+          };
+        } else {
           this._modal = { ...this._modal, streamMode: "mjpeg" };
-          this._render();
         }
+        this._scheduleRender({ modal: true });
+      }
+    } catch (_err) {
+      if (this._modal?.type === "camera" && this._modal.tile?.entity_id === tile.entity_id) {
+        this._modal = { ...this._modal, streamMode: "mjpeg" };
+        this._scheduleRender({ modal: true });
       }
     }
   }
 
-  _extractServiceList(res) {
-    const payload = res?.response ?? res;
-    if (Array.isArray(payload)) return payload;
-    if (payload && typeof payload === "object") {
-      if (Array.isArray(payload.items)) return payload.items;
-      if (Array.isArray(payload.tracks)) return payload.tracks;
-      if (Array.isArray(payload.playlists)) return payload.playlists;
-      if (Array.isArray(payload.albums)) return payload.albums;
-      if (Array.isArray(payload.artists)) return payload.artists;
-      if (Array.isArray(payload.radio)) return payload.radio;
-      const firstArr = Object.values(payload).find((v) => Array.isArray(v));
-      if (firstArr) return firstArr;
+  async _openCameraModal(tile) {
+    const presetHls = tile.live_stream_url ? this._client.getAuthUrl(tile.live_stream_url) : null;
+    const supportsNativeHls =
+      typeof document !== "undefined" &&
+      document.createElement("video").canPlayType("application/vnd.apple.mpegurl") !== "";
+    const initialMode = tile.live_stream_url
+      ? "hls"
+      : tile.stream_type === "mjpeg" || !supportsNativeHls
+        ? "mjpeg"
+        : "hls";
+
+    this._modal = {
+      type: "camera",
+      tile,
+      streamMode: initialMode,
+      hlsUrl: presetHls || null,
+    };
+    this._cameraRefreshTick += 1;
+    this._rebuildRelevantEntityIds();
+    this._scheduleRender({ modal: true });
+
+    if (tile.live_stream_url && !presetHls && typeof this._client.signPath === "function") {
+      this._client
+        .signPath(tile.live_stream_url)
+        .then((signedUrl) => {
+          if (this._modal?.type === "camera" && this._modal.tile?.id === tile.id) {
+            if (signedUrl) {
+              this._modal = { ...this._modal, hlsUrl: signedUrl };
+            } else {
+              this._modal = { ...this._modal, streamMode: "mjpeg" };
+            }
+            this._scheduleRender({ modal: true });
+          }
+        })
+        .catch(() => {
+          if (this._modal?.type === "camera" && this._modal.tile?.id === tile.id) {
+            this._modal = { ...this._modal, streamMode: "mjpeg" };
+            this._scheduleRender({ modal: true });
+          }
+        });
+      return;
     }
-    return [];
+
+    if (!tile.live_stream_url && initialMode === "hls" && tile.entity_id) {
+      await this._fetchCameraHlsUrl(tile);
+    }
+  }
+
+  _getMusicAssistantEntryId() {
+    return (
+      this._config?.music_assistant?.config_entry_id ||
+      this._musicAssistantEntries?.[0]?.entry_id ||
+      null
+    );
   }
 
   async _loadMusicAssistantData(tile) {
     const profile = this._activeProfile();
-    const maEntryId = this._config?.music_assistant?.config_entry_id || undefined;
+    const maEntryId = this._getMusicAssistantEntryId();
     try {
       const queueRes = await this._client.callService({
         deviceId: profile?.device_id || "",
@@ -939,14 +1198,14 @@ class SchwirlDashboardPanel extends HTMLElement {
       if (this._modal?.type === "media" && this._modal.tile?.id === tile.id) {
         this._modal = {
           ...this._modal,
-          maQueue: this._extractServiceList(queueRes),
+          maQueue: parseMaQueue(queueRes, tile.entity_id),
         };
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ modal: true });
       }
     } catch (_err) {
       if (this._modal?.type === "media" && this._modal.tile?.id === tile.id) {
         this._modal = { ...this._modal, maUnavailable: true };
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ modal: true });
         return;
       }
     }
@@ -956,7 +1215,7 @@ class SchwirlDashboardPanel extends HTMLElement {
 
   async _loadMusicAssistantLibrary(tile, mediaType, maEntryId) {
     const profile = this._activeProfile();
-    const entryId = maEntryId || this._config?.music_assistant?.config_entry_id || undefined;
+    const entryId = maEntryId || this._getMusicAssistantEntryId();
     const serviceData = { media_type: mediaType, limit: 25 };
     if (entryId) serviceData.config_entry_id = entryId;
     try {
@@ -972,9 +1231,9 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._modal = {
           ...this._modal,
           maLibraryType: mediaType,
-          maLibrary: this._extractServiceList(libRes),
+          maLibrary: parseMaLibrary(libRes),
         };
-        this._render({ preserveInputs: true });
+        this._scheduleRender({ modal: true });
       }
     } catch (_err) {
       // Leave library empty if unavailable.
@@ -994,18 +1253,19 @@ class SchwirlDashboardPanel extends HTMLElement {
         verifying: false,
         noPinConfigured: !pinConfigured,
       };
-      this._render();
+      this._scheduleRender({ modal: true });
       return;
     }
     this._modal = { type: "settings" };
-    this._render();
+    this._scheduleRender({ modal: true });
   }
 
   _closeModal() {
     clearInterval(this._pinLockoutTimer);
     this._pinLockoutTimer = null;
     this._modal = null;
-    this._render();
+    this._rebuildRelevantEntityIds();
+    this._scheduleRender({ modal: true });
   }
 
   _startPinLockoutCountdown(seconds) {
@@ -1021,7 +1281,7 @@ class SchwirlDashboardPanel extends HTMLElement {
         clearInterval(this._pinLockoutTimer);
         this._pinLockoutTimer = null;
       }
-      this._render();
+      this._scheduleRender({ modal: true });
     }, 1000);
   }
 
@@ -1133,7 +1393,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       onMediaTab: (tab) => {
         if (this._modal?.type === "media") {
           this._modal = { ...this._modal, activeTab: tab };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onMediaLibraryType: (mediaType) => {
@@ -1188,7 +1448,7 @@ class SchwirlDashboardPanel extends HTMLElement {
         const cleaned = String(query || "").trim();
         this._modal = { ...this._modal, maSearchQuery: cleaned };
         if (!cleaned) return;
-        const entryId = this._config?.music_assistant?.config_entry_id || undefined;
+        const entryId = this._getMusicAssistantEntryId();
         const serviceData = { name: cleaned, limit: 15 };
         if (entryId) serviceData.config_entry_id = entryId;
         const res = await this._callTileService(
@@ -1202,18 +1462,21 @@ class SchwirlDashboardPanel extends HTMLElement {
           this._modal = {
             ...this._modal,
             maSearchExecuted: true,
-            maSearchResults: this._extractServiceList(res),
+            maSearchResults: parseMaSearch(res),
           };
-          this._render({ preserveInputs: true });
+          this._scheduleRender({ modal: true });
         }
       },
       onMediaJoin: (speakerId) => {
         const tile = this._modal?.tile;
         if (tile?.entity_id && speakerId) {
+          const rawGroup = this._states[tile.entity_id]?.attributes?.group_members;
+          const currentGroup = Array.isArray(rawGroup) ? rawGroup : [];
+          const groupMembers = [...new Set([...currentGroup, speakerId])];
           this._callTileService(
             "media_player",
             "join",
-            { group_members: [speakerId] },
+            { group_members: groupMembers },
             { entity_id: tile.entity_id }
           );
         }
@@ -1229,13 +1492,13 @@ class SchwirlDashboardPanel extends HTMLElement {
       onCalendarFilter: (filter) => {
         if (this._modal?.type === "calendar") {
           this._modal = { ...this._modal, filterSource: filter };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onCalendarTab: (tab) => {
         if (this._modal?.type === "calendar") {
           this._modal = { ...this._modal, activeTab: tab };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onCalendarMonthStep: (delta) => {
@@ -1246,7 +1509,7 @@ class SchwirlDashboardPanel extends HTMLElement {
           monthYear: nextDt.getFullYear(),
           monthIndex: nextDt.getMonth(),
         };
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onCalendarToday: () => {
         if (this._modal?.type !== "calendar") return;
@@ -1257,12 +1520,12 @@ class SchwirlDashboardPanel extends HTMLElement {
           monthIndex: now.getMonth(),
           selectedDate: localDateIso(now),
         };
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onCalendarSelectDate: (dateIso) => {
         if (this._modal?.type === "calendar" && dateIso) {
           this._modal = { ...this._modal, selectedDate: dateIso };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onCalendarToggleEvent: (eventId) => {
@@ -1271,20 +1534,23 @@ class SchwirlDashboardPanel extends HTMLElement {
             ...this._modal,
             expandedEventId: this._modal.expandedEventId === eventId ? null : eventId,
           };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
 
       // Camera
       onCameraRefresh: () => {
         this._cameraRefreshTick += 1;
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onCameraMode: (mode) => {
         if (this._modal?.type === "camera") {
           this._cameraRefreshTick += 1;
           this._modal = { ...this._modal, streamMode: mode };
-          this._render();
+          this._scheduleRender({ modal: true });
+          if (mode === "hls" && !this._modal.hlsUrl) {
+            this._fetchCameraHlsUrl(this._modal.tile);
+          }
         }
       },
 
@@ -1297,12 +1563,12 @@ class SchwirlDashboardPanel extends HTMLElement {
           pinBuffer: `${this._modal.pinBuffer || ""}${digit}`,
           error: "",
         };
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onPinClear: () => {
         if (this._modal?.type === "pin") {
           this._modal = { ...this._modal, pinBuffer: "", error: "" };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onPinBackspace: () => {
@@ -1312,14 +1578,23 @@ class SchwirlDashboardPanel extends HTMLElement {
             pinBuffer: (this._modal.pinBuffer || "").slice(0, -1),
             error: "",
           };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
       onPinUnlockUnconfigured: () => {
+        if (this._bootstrapUser?.is_admin !== true) {
+          this._modal = {
+            ...this._modal,
+            noPinConfigured: true,
+            error: t("pin.pin_required_no_pin_non_admin"),
+          };
+          this._scheduleRender({ modal: true });
+          return;
+        }
         const after = this._modal?.afterUnlock;
         this._setKioskLocked(false);
         this._modal = after === "settings" ? { type: "settings" } : null;
-        this._render();
+        this._scheduleRender({ shell: true, modal: true });
       },
       onPinSubmit: async () => {
         if (this._modal?.type !== "pin") return;
@@ -1327,14 +1602,32 @@ class SchwirlDashboardPanel extends HTMLElement {
         if (pin.length < 4) return;
         const profile = this._activeProfile();
         this._modal = { ...this._modal, verifying: true, error: "" };
-        this._render();
+        this._scheduleRender({ modal: true });
         try {
           const res = await this._client.verifyPin(pin, profile?.device_id || null);
-          if (res?.configured === false || res?.valid) {
+          if (res?.valid) {
             const after = this._modal?.afterUnlock;
             this._setKioskLocked(false);
             this._modal = after === "settings" ? { type: "settings" } : null;
-            this._render();
+            this._scheduleRender({ shell: true, modal: true });
+            return;
+          }
+          if (res?.configured === false) {
+            if (this._bootstrapUser?.is_admin === true) {
+              const after = this._modal?.afterUnlock;
+              this._setKioskLocked(false);
+              this._modal = after === "settings" ? { type: "settings" } : null;
+              this._scheduleRender({ shell: true, modal: true });
+              return;
+            }
+            this._modal = {
+              ...this._modal,
+              verifying: false,
+              pinBuffer: "",
+              noPinConfigured: true,
+              error: t("pin.pin_required_no_pin_non_admin"),
+            };
+            this._scheduleRender({ modal: true });
             return;
           }
           const lockedSeconds = Number(res?.locked_seconds) || 0;
@@ -1348,7 +1641,7 @@ class SchwirlDashboardPanel extends HTMLElement {
           if (lockedSeconds > 0) {
             this._startPinLockoutCountdown(lockedSeconds);
           }
-          this._render();
+          this._scheduleRender({ modal: true });
         } catch (err) {
           this._modal = {
             ...this._modal,
@@ -1356,7 +1649,7 @@ class SchwirlDashboardPanel extends HTMLElement {
             pinBuffer: "",
             error: err?.message || t("pin.invalid_pin"),
           };
-          this._render();
+          this._scheduleRender({ modal: true });
         }
       },
 
@@ -1365,31 +1658,32 @@ class SchwirlDashboardPanel extends HTMLElement {
         this._selectedDeviceId = deviceId;
         safeWriteStorage(STORAGE_KEYS.deviceId, deviceId);
         this._ensureValidSelections();
+        this._rebuildRelevantEntityIds();
         this._syncLockToUrl();
         this._configureHeartbeatTimer();
-        this._render();
+        this._scheduleRender({ shell: true, modal: true });
         this._refreshCalendars();
       },
       onSettingsToggleLock: () => {
         this._setKioskLocked(!this._isLocked);
-        this._render();
+        this._scheduleRender({ shell: true, modal: true });
       },
       onSettingsTheme: (val) => {
         this._themeOverride = val;
         safeWriteStorage(STORAGE_KEYS.themeOverride, val);
         this._applyTheme();
-        this._render();
+        this._scheduleRender({ shell: true, modal: true });
       },
       onSettingsLang: (val) => {
         this._langPref = val;
         safeWriteStorage(DASHBOARD_LANG_KEY, val);
-        this._render();
+        this._scheduleRender({ shell: true, modal: true });
       },
       onSettingsHeartbeat: (enabled) => {
         this._heartbeatEnabled = Boolean(enabled);
         safeWriteStorage(STORAGE_KEYS.heartbeat, String(this._heartbeatEnabled));
         this._configureHeartbeatTimer();
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onSettingsWakeLock: (enabled) => {
         this._wakeLockEnabled = Boolean(enabled);
@@ -1399,19 +1693,24 @@ class SchwirlDashboardPanel extends HTMLElement {
         } else {
           this._releaseWakeLock();
         }
-        this._render();
+        this._scheduleRender({ modal: true });
       },
       onSettingsLogout: () => {
         this._closeModal();
         this._client.logout();
         this._config = null;
-        this._render();
+        this._rebuildRelevantEntityIds();
+        this._scheduleRender({ shell: true, modal: true, overlay: true });
       },
     };
   }
 
   _setKioskLocked(locked) {
     this._isLocked = Boolean(locked);
+    this._writeStoredKioskLock(
+      this._isLocked,
+      this._activeProfile()?.device_id || this._selectedDeviceId
+    );
     if (safeReadStorage(STORAGE_KEYS.heartbeat) === null) {
       this._heartbeatEnabled = this._isLocked;
       this._configureHeartbeatTimer();
@@ -1447,6 +1746,7 @@ class SchwirlDashboardPanel extends HTMLElement {
       intercomPeers: this._config?.intercom?.peers || [],
       globalDndEntityId: this._config?.intercom?.global_dnd_entity_id || null,
       isLocked: this._isLocked,
+      isAdmin: Boolean(this._bootstrapUser?.is_admin),
       isStandalone: this._isStandalone,
       hasGlobalPin: this._hasGlobalPin,
       themeOverride: this._themeOverride,
@@ -1458,84 +1758,166 @@ class SchwirlDashboardPanel extends HTMLElement {
     };
   }
 
-  _render(options = {}) {
+  _ensureShadowDom() {
+    const root = this.shadowRoot;
+    if (!root || this._domInitialized) return;
+    this._domInitialized = true;
+
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = TOKENS_CSS_URL;
+
+    const style = document.createElement("style");
+    style.textContent = EXTRA_STYLES;
+
+    this._shellEl = document.createElement("div");
+    this._shellEl.id = "shell";
+
+    this._modalEl = document.createElement("div");
+    this._modalEl.id = "modal-layer";
+
+    this._overlayEl = document.createElement("div");
+    this._overlayEl.id = "overlay-layer";
+
+    this._toastEl = document.createElement("div");
+    this._toastEl.id = "toast-layer";
+
+    root.append(link, style, this._shellEl, this._modalEl, this._overlayEl, this._toastEl);
+    this._bindDelegatedEvents();
+  }
+
+  _scheduleRender(layers = null) {
+    const target =
+      layers && typeof layers === "object" && Object.keys(layers).length > 0
+        ? layers
+        : { shell: true, modal: true, overlay: true, toast: true };
+    if (target.shell) this._pendingRender.shell = true;
+    if (target.modal) this._pendingRender.modal = true;
+    if (target.overlay) this._pendingRender.overlay = true;
+    if (target.toast) this._pendingRender.toast = true;
+
+    if (this._rafId !== null) return;
+    const scheduleFn =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame
+        : (cb) => window.setTimeout(cb, 16);
+    this._rafId = scheduleFn(() => {
+      this._rafId = null;
+      const pending = this._pendingRender;
+      this._pendingRender = { shell: false, modal: false, overlay: false, toast: false };
+      this._flushRender(pending);
+    });
+  }
+
+  _flushRender(pending) {
+    this._ensureShadowDom();
     const root = this.shadowRoot;
     if (!root) return;
-
-    const preserveInputs = Boolean(options.preserveInputs);
-    const activeEl = preserveInputs ? root.activeElement : null;
-    const activeSelector = activeEl?.dataset?.modalInput
-      ? `[data-modal-input='${activeEl.dataset.modalInput}']`
-      : activeEl?.id
-        ? `#${activeEl.id}`
-        : null;
-    const activeValue = activeEl && "value" in activeEl ? activeEl.value : null;
-    const scrollPos = root.querySelector(".dashboard-scroll")?.scrollTop || 0;
-    const modalScrollPos = root.querySelector(".modal-sheet__body")?.scrollTop || 0;
 
     const ctx = this._buildContext();
     const { t, lang } = ctx;
 
-    let bodyMarkup = "";
+    if (pending.shell && this._shellEl) {
+      const activeEl = root.activeElement;
+      const activeInShell = Boolean(activeEl && this._shellEl.contains(activeEl));
+      const activeId = activeInShell && activeEl.id ? activeEl.id : null;
+      const activeValue = activeId && "value" in activeEl ? activeEl.value : null;
+      const selStart = activeId && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+      const selEnd = activeId && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+      const scrollPos = this._shellEl.querySelector(".dashboard-scroll")?.scrollTop || 0;
 
-    if (
-      this._isStandalone &&
-      (this._connectionStatus === "auth_required" || this._connectionStatus === "auth_error")
-    ) {
-      bodyMarkup = renderAuthView(this._authState, ctx);
-    } else if (this._loading) {
-      bodyMarkup = `
-        <div class="auth-screen">
-          <div class="empty-state">
-            ${renderIcon("bird", "schwirl-icon schwirl-icon--xl")}
-            <div class="tile__title">${escapeHtml(t("status.loading"))}</div>
+      let bodyMarkup = "";
+      if (
+        this._isStandalone &&
+        (this._connectionStatus === "auth_required" || this._connectionStatus === "auth_error")
+      ) {
+        bodyMarkup = renderAuthView(this._authState, ctx);
+      } else if (this._loading) {
+        bodyMarkup = `
+          <div class="auth-screen">
+            <div class="empty-state">
+              ${renderIcon("bird", "schwirl-icon schwirl-icon--xl")}
+              <div class="tile__title">${escapeHtml(t("status.loading"))}</div>
+            </div>
           </div>
-        </div>
-      `;
-    } else if (this._loadError) {
-      bodyMarkup = `
-        <div class="auth-screen">
-          <div class="auth-card">
-            <div class="tile__title">${escapeHtml(t("status.error_title"))}</div>
-            <div class="error-box">${escapeHtml(this._loadError)}</div>
-            <button type="button" class="btn btn--primary" data-shell-action="retry-bootstrap">
-              ${escapeHtml(t("status.retry"))}
-            </button>
+        `;
+      } else if (this._loadError) {
+        bodyMarkup = `
+          <div class="auth-screen">
+            <div class="auth-card">
+              <div class="tile__title">${escapeHtml(t("status.error_title"))}</div>
+              <div class="error-box">${escapeHtml(this._loadError)}</div>
+              <button type="button" class="btn btn--primary" data-shell-action="retry-bootstrap">
+                ${escapeHtml(t("status.retry"))}
+              </button>
+            </div>
           </div>
-        </div>
-      `;
-    } else {
-      bodyMarkup = this._renderShell(ctx, t, lang);
-    }
+        `;
+      } else {
+        bodyMarkup = this._renderShell(ctx, t, lang);
+      }
 
-    root.innerHTML = `
-      <link rel="stylesheet" href="${escapeHtml(TOKENS_CSS_URL)}" />
-      <style>${EXTRA_STYLES}</style>
-      ${bodyMarkup}
-      ${renderActiveModal(this._modal, ctx)}
-      ${renderDoorbellOverlay(this._doorbell, ctx)}
-      ${this._toast ? `<div class="toast-banner" role="status">${escapeHtml(this._toast)}</div>` : ""}
-    `;
+      this._shellEl.innerHTML = bodyMarkup;
 
-    this._bindShellEvents();
-    if (this._modal) {
-      bindModalEvents(root, this._modal, this._modalHandlers());
-    }
-
-    if (preserveInputs) {
-      const dashScroll = root.querySelector(".dashboard-scroll");
+      const dashScroll = this._shellEl.querySelector(".dashboard-scroll");
       if (dashScroll && scrollPos) dashScroll.scrollTop = scrollPos;
-      const modalBody = root.querySelector(".modal-sheet__body");
-      if (modalBody && modalScrollPos) modalBody.scrollTop = modalScrollPos;
-      if (activeSelector) {
-        const restored = root.querySelector(activeSelector);
+      if (activeId) {
+        const restored = this._shellEl.querySelector(`#${CSS?.escape ? CSS.escape(activeId) : activeId}`);
         if (restored) {
           if (activeValue !== null && "value" in restored) {
             restored.value = activeValue;
           }
           restored.focus();
+          if (selStart !== null && typeof restored.setSelectionRange === "function") {
+            try {
+              restored.setSelectionRange(selStart, selEnd ?? selStart);
+            } catch (_err) {
+              // Ignore selection restore errors on non-text inputs.
+            }
+          }
         }
       }
+    }
+
+    if (pending.modal && this._modalEl) {
+      const activeEl = root.activeElement;
+      const activeInModal = Boolean(activeEl && this._modalEl.contains(activeEl));
+      const activeKey = activeInModal && activeEl.dataset?.modalInput ? activeEl.dataset.modalInput : null;
+      const activeValue = activeKey && "value" in activeEl ? activeEl.value : null;
+      const selStart = activeKey && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+      const selEnd = activeKey && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+      const modalScrollPos = this._modalEl.querySelector(".modal-sheet__body")?.scrollTop || 0;
+
+      this._modalEl.innerHTML = renderActiveModal(this._modal, ctx);
+
+      const modalBody = this._modalEl.querySelector(".modal-sheet__body");
+      if (modalBody && modalScrollPos) modalBody.scrollTop = modalScrollPos;
+      if (activeKey) {
+        const restored = this._modalEl.querySelector(`[data-modal-input='${activeKey}']`);
+        if (restored) {
+          if (activeValue !== null && "value" in restored) {
+            restored.value = activeValue;
+          }
+          restored.focus();
+          if (selStart !== null && typeof restored.setSelectionRange === "function") {
+            try {
+              restored.setSelectionRange(selStart, selEnd ?? selStart);
+            } catch (_err) {
+              // Ignore selection restore errors.
+            }
+          }
+        }
+      }
+    }
+
+    if (pending.overlay && this._overlayEl) {
+      this._overlayEl.innerHTML = renderDoorbellOverlay(this._doorbell, ctx);
+    }
+
+    if (pending.toast && this._toastEl) {
+      this._toastEl.innerHTML = this._toast
+        ? `<div class="toast-banner" role="status">${escapeHtml(this._toast)}</div>`
+        : "";
     }
   }
 
@@ -1709,71 +2091,111 @@ class SchwirlDashboardPanel extends HTMLElement {
     `;
   }
 
-  _bindShellEvents() {
-    const r = this.shadowRoot;
-    if (!r) return;
+  _bindDelegatedEvents() {
+    if (this._shellEl) {
+      this._shellEl.addEventListener("click", (e) => {
+        const target = e.target;
 
-    r.querySelectorAll("[data-shell-action]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const act = el.dataset.shellAction;
-        if (act === "select-page") {
-          this._selectedPageId = el.dataset.pageId || "";
-          this._render();
-        } else if (act === "open-settings") {
-          this._openSettingsOrPin("settings");
-        } else if (act === "lock-action") {
-          if (this._isLocked) {
-            this._openSettingsOrPin("unlock");
-          } else {
-            this._setKioskLocked(true);
-            this._render();
+        const shellActionEl = target?.closest?.("[data-shell-action]");
+        if (shellActionEl && this._shellEl.contains(shellActionEl)) {
+          const act = shellActionEl.dataset.shellAction;
+          if (act === "select-page") {
+            this._selectedPageId = shellActionEl.dataset.pageId || "";
+            this._rebuildRelevantEntityIds();
+            this._scheduleRender({ shell: true });
+          } else if (act === "open-settings") {
+            this._openSettingsOrPin("settings");
+          } else if (act === "lock-action") {
+            if (this._isLocked) {
+              this._openSettingsOrPin("unlock");
+            } else {
+              this._setKioskLocked(true);
+              this._scheduleRender({ shell: true });
+            }
+          } else if (act === "retry-bootstrap") {
+            if (this._isStandalone) {
+              this._bootStandalone();
+            } else {
+              this._loadBootstrap();
+            }
+          } else if (act === "logout") {
+            this._client.logout();
+            this._config = null;
+            this._rebuildRelevantEntityIds();
+            this._scheduleRender({ shell: true, modal: true, overlay: true });
           }
-        } else if (act === "retry-bootstrap") {
-          if (this._isStandalone) {
-            this._bootStandalone();
-          } else {
-            this._loadBootstrap();
+          return;
+        }
+
+        const authActionEl = target?.closest?.("[data-auth-action]");
+        if (authActionEl && this._shellEl.contains(authActionEl)) {
+          const act = authActionEl.dataset.authAction;
+          if (act === "oauth") {
+            this._client.startOAuthLogin({
+              deviceId: this._selectedDeviceId,
+              lock: this._isLocked,
+            });
+          } else if (act === "toggle-llat") {
+            this._authState = { ...this._authState, showLlat: !this._authState.showLlat };
+            this._scheduleRender({ shell: true });
           }
-        } else if (act === "logout") {
-          this._client.logout();
-          this._config = null;
-          this._render();
+          return;
+        }
+
+        const overlayActionEl = target?.closest?.("[data-overlay-action]");
+        if (overlayActionEl && this._shellEl.contains(overlayActionEl)) {
+          const act = overlayActionEl.dataset.overlayAction;
+          if (act === "alert-dismiss") {
+            const id = overlayActionEl.dataset.alertId;
+            this._alerts = this._alerts.filter((a) => a.id !== id);
+            this._scheduleRender({ shell: true });
+          } else if (act === "alert-open-camera") {
+            const id = overlayActionEl.dataset.alertId;
+            const camId = overlayActionEl.dataset.cameraId;
+            this._alerts = this._alerts.filter((a) => a.id !== id);
+            this._scheduleRender({ shell: true });
+            this._openCameraModal({
+              type: "camera",
+              id: "alert_cam",
+              label: createTranslator(this._resolvedLang())("camera.title"),
+              entity_id: camId,
+              stream_type: "hls",
+            });
+          }
+          return;
+        }
+
+        const tileTarget = target?.closest?.("[data-action][data-tile-id]");
+        if (tileTarget && this._shellEl.contains(tileTarget)) {
+          this._handleTileAction(tileTarget.dataset.action, tileTarget.dataset.tileId);
         }
       });
-    });
 
-    // Auth view events
-    r.querySelectorAll("[data-auth-action]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const act = el.dataset.authAction;
-        if (act === "oauth") {
-          this._client.startOAuthLogin({
-            deviceId: this._selectedDeviceId,
-            lock: this._isLocked,
-          });
-        } else if (act === "toggle-llat") {
-          this._authState = { ...this._authState, showLlat: !this._authState.showLlat };
-          this._render();
+      this._shellEl.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const tileTarget = e.target?.closest?.("[data-action][data-tile-id]");
+        if (!tileTarget || tileTarget.tagName === "BUTTON" || !this._shellEl.contains(tileTarget)) {
+          return;
+        }
+        e.preventDefault();
+        this._handleTileAction(tileTarget.dataset.action, tileTarget.dataset.tileId);
+      });
+
+      this._shellEl.addEventListener("input", (e) => {
+        if (e.target?.id === "schwirl-llat-input") {
+          this._authState.llatDraft = e.target.value;
         }
       });
-    });
 
-    const llatInput = r.getElementById("schwirl-llat-input");
-    if (llatInput) {
-      llatInput.addEventListener("input", () => {
-        this._authState.llatDraft = llatInput.value;
-      });
-    }
-
-    const llatForm = r.querySelector("[data-auth-form='llat']");
-    if (llatForm) {
-      llatForm.addEventListener("submit", async (e) => {
+      this._shellEl.addEventListener("submit", async (e) => {
+        const form = e.target?.closest?.("[data-auth-form='llat']");
+        if (!form || !this._shellEl.contains(form)) return;
         e.preventDefault();
         const t = createTranslator(this._resolvedLang());
-        const token = (r.getElementById("schwirl-llat-input")?.value || "").trim();
+        const token = (this._shellEl.querySelector("#schwirl-llat-input")?.value || "").trim();
         if (!token) {
           this._authState = { ...this._authState, error: t("auth.error_invalid_token") };
-          this._render();
+          this._scheduleRender({ shell: true });
           return;
         }
         try {
@@ -1782,23 +2204,25 @@ class SchwirlDashboardPanel extends HTMLElement {
           await this._bootStandalone();
         } catch (_err) {
           this._authState = { ...this._authState, error: t("auth.error_invalid_token") };
-          this._render();
+          this._scheduleRender({ shell: true });
         }
       });
     }
 
-    // Doorbell & alert overlays
-    r.querySelectorAll("[data-overlay-action]").forEach((el) => {
-      el.addEventListener("click", () => {
+    if (this._overlayEl) {
+      this._overlayEl.addEventListener("click", (e) => {
+        const el = e.target?.closest?.("[data-overlay-action]");
+        if (!el || !this._overlayEl.contains(el)) return;
         const act = el.dataset.overlayAction;
         if (act === "doorbell-dismiss") {
           clearTimeout(this._doorbellTimer);
           this._doorbell = null;
-          this._render();
+          this._scheduleRender({ overlay: true });
         } else if (act === "doorbell-open-camera") {
           clearTimeout(this._doorbellTimer);
           const camId = el.dataset.cameraId;
           this._doorbell = null;
+          this._scheduleRender({ overlay: true });
           this._openCameraModal({
             type: "camera",
             id: "doorbell_cam",
@@ -1806,40 +2230,24 @@ class SchwirlDashboardPanel extends HTMLElement {
             entity_id: camId,
             stream_type: "hls",
           });
-        } else if (act === "alert-dismiss") {
-          const id = el.dataset.alertId;
-          this._alerts = this._alerts.filter((a) => a.id !== id);
-          this._render();
-        } else if (act === "alert-open-camera") {
-          const id = el.dataset.alertId;
-          const camId = el.dataset.cameraId;
-          this._alerts = this._alerts.filter((a) => a.id !== id);
-          this._openCameraModal({
-            type: "camera",
-            id: "alert_cam",
-            label: createTranslator(this._resolvedLang())("camera.title"),
-            entity_id: camId,
-            stream_type: "hls",
-          });
         }
       });
-    });
+    }
 
-    // Delegated tile click & keyboard activation (inner action takes priority over outer tile)
-    const grid = r.querySelector(".tile-grid");
-    if (grid) {
-      grid.addEventListener("click", (e) => {
-        const target = e.target?.closest?.("[data-action][data-tile-id]");
-        if (!target || !grid.contains(target)) return;
-        this._handleTileAction(target.dataset.action, target.dataset.tileId);
+    if (this._modalEl) {
+      this._modalEl.addEventListener("pointerdown", (e) => {
+        if (e.target?.matches?.('input[type="range"]')) {
+          this._sliderDragging = true;
+        }
       });
-      grid.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        const target = e.target?.closest?.("[data-action][data-tile-id]");
-        if (!target || target.tagName === "BUTTON") return;
-        e.preventDefault();
-        this._handleTileAction(target.dataset.action, target.dataset.tileId);
+      this._modalEl.addEventListener("pointerup", () => this._clearSliderDragging());
+      this._modalEl.addEventListener("pointercancel", () => this._clearSliderDragging());
+      this._modalEl.addEventListener("change", (e) => {
+        if (e.target?.matches?.('input[type="range"]')) {
+          this._clearSliderDragging();
+        }
       });
+      bindModalEvents(this._modalEl, () => this._modal, () => this._modalHandlers());
     }
   }
 }

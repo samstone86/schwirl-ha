@@ -1013,3 +1013,222 @@ export function buildMonthGrid(year, monthIndex) {
   }
   return weeks;
 }
+
+/* ---------------- Music Assistant Response Helpers ---------------- */
+
+const MA_SEARCH_CATEGORIES = [
+  ["artists", "artist"],
+  ["albums", "album"],
+  ["tracks", "track"],
+  ["playlists", "playlist"],
+  ["radio", "radio"],
+  ["podcasts", "podcast"],
+  ["audiobooks", "audiobook"],
+];
+
+function extractMaImage(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (typeof obj.image === "string" && obj.image.trim()) {
+    return obj.image.trim();
+  }
+  if (obj.image && typeof obj.image === "object") {
+    const p = obj.image.path || obj.image.url;
+    if (typeof p === "string" && p.trim()) return p.trim();
+  }
+  const metaImgs = obj.metadata?.images;
+  if (Array.isArray(metaImgs)) {
+    for (const img of metaImgs) {
+      if (typeof img === "string" && img.trim()) return img.trim();
+      if (img && typeof img === "object") {
+        const p = img.path || img.url;
+        if (typeof p === "string" && p.trim()) return p.trim();
+      }
+    }
+  }
+  if (obj.album && typeof obj.album === "object") {
+    return extractMaImage(obj.album);
+  }
+  return null;
+}
+
+function normalizeMaQueueItem(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const media = raw.media_item && typeof raw.media_item === "object" ? raw.media_item : raw;
+  const name = media.name || raw.name || media.title || raw.title || "";
+  const uri = media.uri || raw.uri || raw.media_id || "";
+  if (!name && !uri) {
+    return null;
+  }
+  const artist =
+    media.artists?.[0]?.name ||
+    raw.artists?.[0]?.name ||
+    media.artist ||
+    raw.artist ||
+    media.album?.name ||
+    raw.album?.name ||
+    "";
+  return {
+    name: String(name),
+    artist: String(artist),
+    media_type: String(media.media_type || raw.media_type || "track"),
+    uri: String(uri),
+    image: extractMaImage(media) || extractMaImage(raw),
+    duration: Number.isFinite(Number(raw.duration ?? media.duration))
+      ? Number(raw.duration ?? media.duration)
+      : null,
+    raw,
+  };
+}
+
+/**
+ * Parse a Home Assistant `music_assistant.get_queue` service response.
+ * Unwraps optional `entityId` keying and extracts current/next items, queue count, shuffle, and repeat.
+ * @param {any} response
+ * @param {string|null|undefined} [entityId]
+ * @returns {{ currentItem: object|null, nextItem: object|null, itemsCount: number, shuffle: boolean, repeat: string }}
+ */
+export function parseMaQueue(response, entityId) {
+  if (!response || typeof response !== "object") {
+    return { currentItem: null, nextItem: null, itemsCount: 0, shuffle: false, repeat: "off" };
+  }
+  let q = response;
+  if (entityId && response[entityId] && typeof response[entityId] === "object") {
+    q = response[entityId];
+  } else if (
+    !Array.isArray(response) &&
+    !("current_item" in response) &&
+    !("currentItem" in response) &&
+    !("next_item" in response) &&
+    !("nextItem" in response) &&
+    !("items" in response) &&
+    !("shuffle_enabled" in response) &&
+    !("shuffle" in response)
+  ) {
+    const nested = Object.values(response).find(
+      (v) =>
+        v &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        ("current_item" in v || "next_item" in v || "items" in v || "queue_id" in v)
+    );
+    if (nested) {
+      q = nested;
+    }
+  }
+
+  if (Array.isArray(q)) {
+    const currentItem = normalizeMaQueueItem(q[0]);
+    const nextItem = normalizeMaQueueItem(q[1]);
+    return {
+      currentItem,
+      nextItem,
+      itemsCount: q.length,
+      shuffle: false,
+      repeat: "off",
+    };
+  }
+
+  const currentItem = normalizeMaQueueItem(
+    q.current_item ?? q.currentItem ?? (Array.isArray(q.items) ? q.items[0] : null)
+  );
+  const nextItem = normalizeMaQueueItem(
+    q.next_item ?? q.nextItem ?? (Array.isArray(q.items) ? q.items[1] : null)
+  );
+
+  let itemsCount = 0;
+  if (Array.isArray(q.items)) {
+    itemsCount = q.items.length;
+  } else if (q.items !== undefined && q.items !== null && Number.isFinite(Number(q.items))) {
+    itemsCount = Math.max(0, Math.trunc(Number(q.items)));
+  } else if (q.items_count !== undefined && q.items_count !== null && Number.isFinite(Number(q.items_count))) {
+    itemsCount = Math.max(0, Math.trunc(Number(q.items_count)));
+  } else if (Array.isArray(q.queue_items)) {
+    itemsCount = q.queue_items.length;
+  } else if (currentItem) {
+    itemsCount = nextItem ? 2 : 1;
+  }
+
+  return {
+    currentItem,
+    nextItem,
+    itemsCount,
+    shuffle: Boolean(q.shuffle_enabled ?? q.shuffle ?? false),
+    repeat: String(q.repeat_mode ?? q.repeat ?? "off"),
+  };
+}
+
+/**
+ * Parse a Home Assistant `music_assistant.search` response across all MA media categories
+ * into normalized typed items `{ name, media_type, uri, image }`.
+ * @param {any} response
+ * @returns {Array<{ name: string, media_type: string, uri: string, image: string|null }>}
+ */
+export function parseMaSearch(response) {
+  if (!response || typeof response !== "object") {
+    return [];
+  }
+  const results = [];
+  let matchedCategory = false;
+
+  for (const [categoryKey, defaultType] of MA_SEARCH_CATEGORIES) {
+    const list = response[categoryKey];
+    if (!Array.isArray(list)) {
+      continue;
+    }
+    matchedCategory = true;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || item.title || "").trim();
+      const uri = String(item.uri || item.item_id || item.media_id || name).trim();
+      if (!name && !uri) continue;
+      results.push({
+        name: name || uri,
+        media_type: String(item.media_type || defaultType),
+        uri,
+        image: extractMaImage(item),
+      });
+    }
+  }
+
+  if (!matchedCategory) {
+    const fallbackList = Array.isArray(response)
+      ? response
+      : Array.isArray(response.items)
+        ? response.items
+        : [];
+    for (const item of fallbackList) {
+      if (typeof item === "string" && item.trim()) {
+        results.push({ name: item.trim(), media_type: "track", uri: item.trim(), image: null });
+      } else if (item && typeof item === "object") {
+        const name = String(item.name || item.title || "").trim();
+        const uri = String(item.uri || item.item_id || item.media_id || name).trim();
+        if (!name && !uri) continue;
+        results.push({
+          name: name || uri,
+          media_type: String(item.media_type || "track"),
+          uri,
+          image: extractMaImage(item),
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Extract the item list from a Home Assistant `music_assistant.get_library` response.
+ * @param {any} response
+ * @returns {Array<any>}
+ */
+export function parseMaLibrary(response) {
+  if (Array.isArray(response)) {
+    return response;
+  }
+  if (response && typeof response === "object" && Array.isArray(response.items)) {
+    return response.items;
+  }
+  return [];
+}
